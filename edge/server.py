@@ -245,6 +245,16 @@ class DockStateController:
             sample_rate=48000,
             vc_fn=_vc_hook if self.npu_rvc is not None else None,
         )
+        self.lock = threading.Lock()
+        self.last_forge_prompt: str = ""
+        self.hw_volume_pct: int = max(10, min(75, initial_vol_pct))
+        self.mic_source: str = "auto"  # "auto" (USB dynamic/onboard PDM) | "headset" (USB-C inline mic)
+        self.runner: Optional[AlsaDuplexRunner] = None
+        self.pinned_in_name = "未检测到麦克风"
+        self.pinned_out_name = "待插入 USB-C 耳机"
+        self._out_card: Optional[int] = None
+        if start_audio:
+            self.start_audio_loop()
 
     def _on_audio_block(self, mono_48k: np.ndarray) -> np.ndarray:
         if self.recording_active:
@@ -268,16 +278,6 @@ class DockStateController:
         dur = round(len(full_48k) / 48000.0, 1)
         wav_bytes = float32_to_wav_bytes(full_48k[::3], sample_rate=16000)
         return wav_bytes, dur
-        self.lock = threading.Lock()
-        self.last_forge_prompt: str = ""
-        self.hw_volume_pct: int = max(10, min(75, initial_vol_pct))
-        self.mic_source: str = "auto"  # "auto" (USB dynamic/onboard PDM) | "headset" (USB-C inline mic)
-        self.runner: Optional[AlsaDuplexRunner] = None
-        self.pinned_in_name = "未检测到麦克风"
-        self.pinned_out_name = "待插入 USB-C 耳机"
-        self._out_card: Optional[int] = None
-        if start_audio:
-            self.start_audio_loop()
 
     def _apply_safe_mixer(self, card: int, vol_pct: int, enable_headset_mic: bool = False) -> None:
         vol_pct = max(10, min(75, int(vol_pct)))

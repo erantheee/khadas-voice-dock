@@ -4,6 +4,14 @@ import numpy as np
 
 from edge.audio_devices import parse_alsa_list, select_io_pair
 from edge.dsp_pipeline import EdgeVoicePipeline
+from edge.server import DockStateController
+
+
+def test_controller_initializes_without_audio():
+    ctrl = DockStateController(start_audio=False)
+    snap = ctrl.snapshot()
+    assert snap["ic_mode"] is True
+    assert len(snap["slots"]) == 5
 
 
 def test_alsa_pinning_blocks_usbc_headset_mic_and_picks_dedicated_mic():
