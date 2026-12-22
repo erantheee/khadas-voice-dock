@@ -164,7 +164,19 @@ def save_designed_voice(
         "voice_description": voice_description[:500],
         "generated_voice_id": generated_voice_id,
     }
-    return _http_json("POST", "/v1/text-to-voice", payload, key, timeout=30.0)
+    try:
+        return _http_json("POST", "/v1/text-to-voice", payload, key, timeout=30.0)
+    except RuntimeError as exc:
+        if "voice_limit_reached" not in str(exc):
+            raise
+        # Auto-free oldest generated/cloned slot (same strategy as 8765 voice_foundry.py)
+        voices = _http_json("GET", "/v1/voices", None, key, timeout=15.0).get("voices", [])
+        custom = [v for v in voices if v.get("category") in ("generated", "cloned")]
+        if not custom:
+            raise
+        victim_id = custom[-1]["voice_id"]
+        _http_json("DELETE", f"/v1/voices/{victim_id}", None, key, timeout=15.0)
+        return _http_json("POST", "/v1/text-to-voice", payload, key, timeout=30.0)
 
 
 def synthesize_laugh_pcm(

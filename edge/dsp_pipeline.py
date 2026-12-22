@@ -55,10 +55,10 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     "goblin": VoiceSlot(
         slot_id="goblin",
         name="地精 (Goblin / B-Box)",
-        pitch_semitones=6.5,
-        nasal_peak_hz=2200.0,
-        chest_cut_hz=290.0,
-        reverb_wet=0.05,
+        pitch_semitones=7.5,
+        nasal_peak_hz=2450.0,
+        chest_cut_hz=330.0,
+        reverb_wet=0.04,
         transient_boost=1.65,
     ),
     "pop_harmony": VoiceSlot(
@@ -395,8 +395,10 @@ class EdgeVoicePipeline:
             y, self._chest_zi = _biquad_filter(y, cb, ca, self._chest_zi)
 
         if slot.nasal_peak_hz > 200.0:
-            nb, na = _biquad_peaking_coeffs(slot.nasal_peak_hz, 2.2, 7.5, self.sr)
+            nb, na = _biquad_peaking_coeffs(slot.nasal_peak_hz, 2.4, 9.5, self.sr)
             y, self._nasal_zi = _biquad_filter(y, nb, na, self._nasal_zi)
+            # Add sharp raspy vocal-fry grit for Goblin/creature timbre
+            y = np.tanh(y * 3.8) * 0.45 + y * 0.55
 
         if slot.sub_octave_mix > 0.01:
             sub = np.empty_like(y)
