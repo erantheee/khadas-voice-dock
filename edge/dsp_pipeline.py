@@ -410,11 +410,12 @@ class EdgeVoicePipeline:
     ) -> None:
         self.sr = sample_rate
         self.slots: Dict[str, VoiceSlot] = {k: v for k, v in DEFAULT_SLOTS.items()}
-        self.active_slot_id: str = "frost_deathlord"
-        self.denoise_strength: float = 0.65
-        self.gate_floor_linear: float = 10.0 ** (-56.0 / 20.0)
-        self.input_preamp: float = 4.0     # +12 dB mic preamp for inline headset / dynamic mics
-        self.output_gain: float = 0.72     # Balanced monitor loudness (adjustable on UI)
+        self.active_slot_id: str = "gender_swap"
+        self.denoise_strength: float = 0.94
+        self.gate_floor_linear: float = 10.0 ** (-36.0 / 20.0)
+        self.input_preamp: float = 1.8     # Mild +5dB preamp so mic floor stays clean
+        self.output_gain: float = 0.65
+        self._gate_env: float = 0.0        # Smooth attack/release noise gate envelope
         self.speaker_f0_hz: float = 0.0
         self.speaker_gender: str = "检测中"
         self.applied_shift_st: float = 0.0
@@ -466,11 +467,11 @@ class EdgeVoicePipeline:
 
     def _denoise_nearfield(self, x: np.ndarray) -> np.ndarray:
         rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
-        if rms >= self.gate_floor_linear * 2.5:
-            return x
-        ratio = rms / (self.gate_floor_linear * 2.5)
-        attenuation = (1.0 - self.denoise_strength) + self.denoise_strength * (ratio ** 1.5)
-        return (x * float(np.clip(attenuation, 0.08, 1.0))).astype(np.float32)
+        target_g = 1.0 if rms >= self.gate_floor_linear else float(np.clip((rms / self.gate_floor_linear) ** 2.2 * 0.08, 0.015, 0.25))
+        # Fast 3ms attack when voice starts, smooth 90ms release to avoid choppy cutoff
+        alpha = 0.75 if target_g > self._gate_env else 0.12
+        self._gate_env = (1.0 - alpha) * self._gate_env + alpha * target_g
+        return (x * self._gate_env).astype(np.float32)
 
     def _apply_character_fx(self, x: np.ndarray, slot: VoiceSlot, emotion_boost: float) -> np.ndarray:
         y = x.copy()
