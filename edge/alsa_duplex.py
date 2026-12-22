@@ -97,8 +97,8 @@ class AlsaDuplexRunner:
                 f"open playback {self.playback_hw}",
             )
 
-            # 25ms ALSA buffer for glitch-free ARM execution
-            latency_us = 25000
+            # 40ms ALSA ring buffer (~10ms periods) for glitch-free Rockchip PDM + USB-C DAC
+            latency_us = 40000
             _chk(
                 asound.snd_pcm_set_params(
                     cap_handle,
@@ -125,6 +125,7 @@ class AlsaDuplexRunner:
             )
             _chk(asound.snd_pcm_prepare(cap_handle), "prepare capture")
             _chk(asound.snd_pcm_prepare(play_handle), "prepare playback")
+            _chk(asound.snd_pcm_start(cap_handle), "start capture")
 
             in_buf = np.empty((self.block_frames, self.in_channels), dtype=np.int16)
             out_buf = np.empty((self.block_frames, self.out_channels), dtype=np.int16)
@@ -143,6 +144,7 @@ class AlsaDuplexRunner:
                     rec = asound.snd_pcm_recover(cap_handle, int(r), 1)
                     if rec < 0:
                         _chk(rec, "recover capture")
+                    asound.snd_pcm_start(cap_handle)
                     continue
                 if r == 0:
                     continue
