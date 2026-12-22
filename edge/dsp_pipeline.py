@@ -34,18 +34,24 @@ def _biquad_highpass_coeffs(cutoff_hz: float, sample_rate: int) -> tuple[np.ndar
 
 
 def _biquad_filter(x: np.ndarray, b: np.ndarray, a: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Direct-Form II Transposed streaming biquad filter."""
-    y = np.empty_like(x, dtype=np.float32)
-    z0, z1 = float(z[0]), float(z[1])
-    b0, b1, b2 = float(b[0]), float(b[1]), float(b[2])
-    a1, a2 = float(a[1]), float(a[2])
-    for i in range(len(x)):
-        xi = float(x[i])
-        yi = b0 * xi + z0
-        z0 = b1 * xi - a1 * yi + z1
-        z1 = b2 * xi - a2 * yi
-        y[i] = yi
-    return y, np.array([z0, z1], dtype=np.float64)
+    """Direct-Form II Transposed streaming biquad filter (NumPy-fast for 480-sample blocks)."""
+    # Try scipy C implementation if available, otherwise fast local loop
+    try:
+        from scipy.signal import lfilter
+        y, zf = lfilter(b, a, x, zi=z)
+        return y.astype(np.float32), zf
+    except ImportError:
+        y = np.empty_like(x, dtype=np.float32)
+        z0, z1 = float(z[0]), float(z[1])
+        b0, b1, b2 = float(b[0]), float(b[1]), float(b[2])
+        a1, a2 = float(a[1]), float(a[2])
+        for i in range(len(x)):
+            xi = float(x[i])
+            yi = b0 * xi + z0
+            z0 = b1 * xi - a1 * yi + z1
+            z1 = b2 * xi - a2 * yi
+            y[i] = yi
+        return y, np.array([z0, z1], dtype=np.float64)
 
 
 @dataclass
@@ -220,32 +226,32 @@ class StreamingPitchShifter:
             return x
         ratio = 2.0 ** (semitones / 12.0)
         n = len(x)
-        out = np.empty(n, dtype=np.float32)
         half = self.win * 0.5
-        buf = self._buf
         blen = self.buf_len
-        wptr = self._wptr
-        phase = self._phase
         step = 1.0 - ratio
 
-        for i in range(n):
-            buf[wptr] = x[i]
-            p1 = (wptr - half - phase) % blen
-            p2 = (wptr - half - ((phase + half) % self.win)) % blen
-            i1 = int(p1)
-            f1 = p1 - i1
-            s1 = buf[i1] * (1.0 - f1) + buf[(i1 + 1) % blen] * f1
-            i2 = int(p2)
-            f2 = p2 - i2
-            s2 = buf[i2] * (1.0 - f2) + buf[(i2 + 1) % blen] * f2
-            w = 0.5 - 0.5 * math.cos(2.0 * math.pi * (phase / self.win))
-            out[i] = s1 * w + s2 * (1.0 - w)
-            phase = (phase + step) % self.win
-            wptr = (wptr + 1) % blen
+        # Vectorized ring write
+        idx_w = (self._wptr + np.arange(n)) % blen
+        self._buf[idx_w] = x
 
-        self._wptr = wptr
-        self._phase = phase
-        return out
+        phases = (self._phase + step * np.arange(n, dtype=np.float64)) % self.win
+        p1 = (idx_w - half - phases) % blen
+        p2 = (idx_w - half - ((phases + half) % self.win)) % blen
+
+        i1 = p1.astype(np.int32)
+        f1 = (p1 - i1).astype(np.float32)
+        s1 = self._buf[i1] * (1.0 - f1) + self._buf[(i1 + 1) % blen] * f1
+
+        i2 = p2.astype(np.int32)
+        f2 = (p2 - i2).astype(np.float32)
+        s2 = self._buf[i2] * (1.0 - f2) + self._buf[(i2 + 1) % blen] * f2
+
+        w = (0.5 - 0.5 * np.cos(2.0 * math.pi * (phases / self.win))).astype(np.float32)
+        out = s1 * w + s2 * (1.0 - w)
+
+        self._wptr = int((self._wptr + n) % blen)
+        self._phase = float((self._phase + step * n) % self.win)
+        return out.astype(np.float32)
 
 
 class EdgeVoicePipeline:

@@ -61,6 +61,10 @@ TOUCH_UI_HTML = """<!doctype html>
       <span id="meterLabel" class="meta" style="margin:0;">IN: -100dB | OUT: -100dB | 0.0ms</span>
     </div>
     <input id="volSlider" type="range" min="10" max="75" value="35" style="width:100%;margin-top:8px;" oninput="setVol(this.value)"/>
+    <div class="row" style="margin-top:10px;">
+      <button id="micOnboardBtn" class="act" style="background:#334155;" onclick="setMicSrc('auto')">🎤 专用/板载麦</button>
+      <button id="micHeadsetBtn" class="act" style="background:#334155;" onclick="setMicSrc('headset')">🎧 临时用耳机麦</button>
+    </div>
   </div>
 
   <div id="slots" class="grid"></div>
@@ -94,6 +98,8 @@ function render() {
     document.getElementById("volLabel").textContent = state.hw_volume_pct + "%";
     document.getElementById("volSlider").value = state.hw_volume_pct;
   }
+  document.getElementById("micOnboardBtn").style.background = state.mic_source === "auto" ? "#0284c7" : "#334155";
+  document.getElementById("micHeadsetBtn").style.background = state.mic_source === "headset" ? "#0284c7" : "#334155";
   document.getElementById("meterLabel").textContent = `IN: ${state.in_peak_db}dB | OUT: ${state.out_peak_db}dB | ${state.loop_ms}ms`;
   const grid = document.getElementById("slots");
   grid.innerHTML = "";
@@ -131,6 +137,10 @@ function setVol(v) {
     fetch("/api/volume", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({volume_pct:Number(v)})});
   }, 80);
 }
+async function setMicSrc(src) {
+  await fetch("/api/input_source", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({source:src})});
+  refresh();
+}
 setInterval(refresh, 1000);
 refresh();
 </script>
@@ -145,6 +155,7 @@ class DockStateController:
         self.lock = threading.Lock()
         self.last_forge_prompt: str = ""
         self.hw_volume_pct: int = max(10, min(75, initial_vol_pct))
+        self.mic_source: str = "auto"  # "auto" (USB dynamic/onboard PDM) | "headset" (USB-C inline mic)
         self.runner: Optional[AlsaDuplexRunner] = None
         self.pinned_in_name = "未检测到麦克风"
         self.pinned_out_name = "待插入 USB-C 耳机"
@@ -152,17 +163,26 @@ class DockStateController:
         if start_audio:
             self.start_audio_loop()
 
-    def _apply_safe_mixer(self, card: int, vol_pct: int) -> None:
+    def _apply_safe_mixer(self, card: int, vol_pct: int, enable_headset_mic: bool = False) -> None:
         vol_pct = max(10, min(75, int(vol_pct)))
         self.hw_volume_pct = vol_pct
         for ctrl in ("PCM", "Headphone", "Speaker", "Master"):
             subprocess.run(["amixer", "-c", str(card), "sset", ctrl, f"{vol_pct}%", "unmute"], capture_output=True)
-        # Mute USB-C headset inline mic so only dedicated mic captures audio
-        subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "0%", "mute"], capture_output=True)
+        if enable_headset_mic:
+            subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "80%", "unmute"], capture_output=True)
+        else:
+            subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "0%", "mute"], capture_output=True)
 
     def start_audio_loop(self) -> None:
+        if self.runner is not None:
+            self.runner.stop()
+            self.runner = None
         caps, plays = list_alsa_devices()
         mic, hp = select_io_pair(caps, plays)
+        if self.mic_source == "headset" and hp is not None:
+            headset_cap = next((c for c in caps if c.card == hp.card), None)
+            if headset_cap is not None:
+                mic = headset_cap
         if mic:
             self.pinned_in_name = f"{mic.hw_id} ({mic.card_id})"
         if hp:
@@ -170,7 +190,8 @@ class DockStateController:
             self._out_card = hp.card
         # Only start live monitor when a real USB headset/DAC (non-HDMI/DP) is attached
         if mic and hp and not any(k in hp.card_id.lower() for k in ("rockchipdp", "rockchiphdmi")):
-            self._apply_safe_mixer(hp.card, self.hw_volume_pct)
+            use_headset_mic = (mic.card == hp.card)
+            self._apply_safe_mixer(hp.card, self.hw_volume_pct, enable_headset_mic=use_headset_mic)
             self.runner = AlsaDuplexRunner(
                 capture_hw=mic.hw_id,
                 playback_hw=hp.hw_id,
@@ -181,6 +202,12 @@ class DockStateController:
                 out_channels=2,
             )
             self.runner.start()
+
+    def set_mic_source(self, src: str) -> None:
+        if src not in ("auto", "headset"):
+            return
+        self.mic_source = src
+        self.start_audio_loop()
 
     def set_volume(self, vol_pct: int) -> None:
         vol_pct = max(10, min(75, int(vol_pct)))
@@ -202,6 +229,7 @@ class DockStateController:
                 "out_peak_db": self.runner.out_peak_db if self.runner else -100.0,
                 "loop_ms": self.runner.loop_ms if self.runner else 0.0,
                 "hw_volume_pct": self.hw_volume_pct,
+                "mic_source": self.mic_source,
                 "slots": [
                     {"slot_id": s.slot_id, "name": s.name, "pitch": s.pitch_semitones}
                     for s in self.pipeline.slots.values()
@@ -261,6 +289,10 @@ def make_handler(ctrl: DockStateController):
                 return
             if self.path == "/api/volume":
                 ctrl.set_volume(int(data.get("volume_pct", 35)))
+                self._send_json(ctrl.snapshot())
+                return
+            if self.path == "/api/input_source":
+                ctrl.set_mic_source(str(data.get("source", "auto")))
                 self._send_json(ctrl.snapshot())
                 return
             if self.path == "/api/forge_stub":
