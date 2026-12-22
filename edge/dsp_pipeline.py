@@ -623,7 +623,7 @@ class EdgeVoicePipeline:
     def set_gender_bank(self, bank: str) -> None:
         self.gender_bank = "male" if bank == "male" else "female"
         cur = self.slots.get(self.active_slot_id)
-        if cur and cur.gender_group not in ("shared", self.gender_bank):
+        if cur is None or cur.gender_group != self.gender_bank:
             self.active_slot_id = "man_young" if self.gender_bank == "male" else "girl_young"
 
     def _inject_demo_laugh_clips(self) -> None:

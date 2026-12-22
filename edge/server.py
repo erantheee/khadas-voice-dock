@@ -61,8 +61,8 @@ TOUCH_UI_HTML = """<!doctype html>
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
   .act { flex:1; padding:10px 12px; border-radius:10px; border:1px solid transparent; font-weight:700; background:#334155; color:#fff; cursor:pointer; min-width:110px; }
   .act.pri { background:var(--acc); }
-  .act.sel { background:#0284c7; border-color:#38bdf8; }
-  .act.gender-sel { background:#7c3aed; border-color:#c084fc; }
+  .act.sel { background:#0284c7; border-color:#38bdf8; box-shadow:0 0 0 2px rgba(56,189,248,0.35); }
+  .act.gender-sel { background:#7c3aed; border-color:#e9d5ff; box-shadow:0 0 0 2px rgba(192,132,252,0.45); }
   .chip { padding:6px 10px; border-radius:99px; border:1px solid #334155; background:#0f172a; color:#cbd5e1; font-size:12.5px; cursor:pointer; }
   .chip:hover { border-color:#a855f7; color:#fff; }
   .meta { font-size:12px; color:var(--mut); margin-top:6px; line-height:1.45; }
@@ -93,9 +93,10 @@ TOUCH_UI_HTML = """<!doctype html>
       <button id="micOnboardBtn" class="act" onclick="setMicSrc('auto')">🎤 专用/板载麦</button>
       <button id="micHeadsetBtn" class="act" onclick="setMicSrc('headset')">🎧 临时用耳机麦</button>
     </div>
-    <div class="row" style="margin-top:8px;">
-      <button id="bankFemaleBtn" class="act" onclick="setGenderBank('female')">👩 女声年龄预设组 (青/中/老)</button>
-      <button id="bankMaleBtn" class="act" onclick="setGenderBank('male')">👨 男声年龄预设组 (青/中/老)</button>
+    <div style="margin-top:8px;font-size:12px;color:var(--mut);">说话人本人声底（同性别零假音年龄段切换）：</div>
+    <div class="row" style="margin-top:5px;">
+      <button id="bankFemaleBtn" type="button" class="act" onclick="setGenderBank('female')">👩 我是女声 (青/中/老年女)</button>
+      <button id="bankMaleBtn" type="button" class="act" onclick="setGenderBank('male')">👨 我是男声 (青/中/老年男)</button>
     </div>
   </div>
 
@@ -118,11 +119,11 @@ TOUCH_UI_HTML = """<!doctype html>
       <span class="meta" style="margin:0;">ElevenLabs ttv_v3 / IVC / STS</span>
     </div>
 
-    <div style="margin-top:10px;font-size:12.5px;color:var(--mut);font-weight:600;">① 目标音色性别（必选，明确告诉软件你要男声还是女声）</div>
+    <div style="margin-top:10px;font-size:12.5px;color:var(--mut);font-weight:600;">① 目标音色性别（必选，明确告诉 ElevenLabs 你要捏什么性别）</div>
     <div class="row" style="margin-top:6px;">
-      <button id="tgMale" class="act gender-sel" onclick="setTargetGender('male')">👨 我要男声</button>
-      <button id="tgFemale" class="act" onclick="setTargetGender('female')">👩 我要女声</button>
-      <button id="tgCreature" class="act" onclick="setTargetGender('creature')">👹 奇幻/非人怪物</button>
+      <button id="tgMale" type="button" class="act gender-sel" onclick="setTargetGender('male')">✓ 👨 我要男声</button>
+      <button id="tgFemale" type="button" class="act" onclick="setTargetGender('female')">👩 我要女声</button>
+      <button id="tgCreature" type="button" class="act" onclick="setTargetGender('creature')">👹 奇幻/非人怪物</button>
     </div>
 
     <div style="margin-top:10px;font-size:12.5px;color:var(--mut);font-weight:600;">② 捏声方式</div>
@@ -182,9 +183,11 @@ TOUCH_UI_HTML = """<!doctype html>
   </div>
 
 <script>
+const UI_VER = "20261222-v3";
 let state = { ic_mode: true, gender_bank: "female", active_slot: "girl_young", slots: [], custom_sts_enabled: false, custom_voice_id: "" };
 let targetGender = "male";
-let selectedStyleKey = "male_middle";
+let selectedStyleKey = "male_young";
+let lastAutoPrompt = "";
 
 const GENDER_CHIPS = {
   male: [
@@ -215,25 +218,51 @@ function renderChips() {
     b.textContent = label;
     b.onclick = () => {
       selectedStyleKey = skey;
+      lastAutoPrompt = desc;
       document.getElementById("prompt").value = desc;
     };
     box.appendChild(b);
   });
 }
 
-function setTargetGender(g) {
+function _genderTitle(g) {
+  return g === "male" ? "男声" : (g === "female" ? "女声" : "奇幻生物");
+}
+
+function _updateForgeBtnLabel() {
+  const m = document.getElementById("forgeMode").value;
+  const gTxt = _genderTitle(targetGender);
+  document.getElementById("forgeBtn").textContent = m === "morph"
+    ? `🎙️ 录 12s 声纹并用 ElevenLabs 捏 3 组【${gTxt}】样本`
+    : `✨ 用 ElevenLabs 直接捏 3 组【${gTxt}】样本`;
+}
+
+function setTargetGender(g, silent) {
   targetGender = g;
-  document.getElementById("tgMale").className = "act" + (g === "male" ? " gender-sel" : "");
-  document.getElementById("tgFemale").className = "act" + (g === "female" ? " gender-sel" : "");
-  document.getElementById("tgCreature").className = "act" + (g === "creature" ? " gender-sel" : "");
+  const mBtn = document.getElementById("tgMale");
+  const fBtn = document.getElementById("tgFemale");
+  const cBtn = document.getElementById("tgCreature");
+  mBtn.className = "act" + (g === "male" ? " gender-sel" : "");
+  fBtn.className = "act" + (g === "female" ? " gender-sel" : "");
+  cBtn.className = "act" + (g === "creature" ? " gender-sel" : "");
+  mBtn.textContent = (g === "male" ? "✓ " : "") + "👨 我要男声";
+  fBtn.textContent = (g === "female" ? "✓ " : "") + "👩 我要女声";
+  cBtn.textContent = (g === "creature" ? "✓ " : "") + "👹 奇幻/非人怪物";
+
   const def = (GENDER_CHIPS[g] || [])[0];
-  if (def) {
+  const pEl = document.getElementById("prompt");
+  const curVal = pEl.value.trim();
+  const isPresetPrompt = !curVal || curVal === lastAutoPrompt || Object.values(GENDER_CHIPS).some(arr => arr.some(item => item[2] === curVal));
+  if (def && isPresetPrompt) {
     selectedStyleKey = def[0];
-    if (!document.getElementById("prompt").value.trim()) {
-      document.getElementById("prompt").value = def[2];
-    }
+    lastAutoPrompt = def[2];
+    pEl.value = def[2];
   }
   renderChips();
+  _updateForgeBtnLabel();
+  if (!silent) {
+    document.getElementById("statusMsg").textContent = `已锁定捏声目标性别：【${_genderTitle(g)}】— 可选上方快捷标签或改描述，点击紫色按钮生成 3 组 ${_genderTitle(g)} 样本。`;
+  }
 }
 
 async function onForgeModeChange() {
@@ -241,9 +270,7 @@ async function onForgeModeChange() {
   document.getElementById("morphBox").style.display = m === "morph" ? "block" : "none";
   document.getElementById("libraryBox").style.display = m === "library" ? "block" : "none";
   document.getElementById("promptSection").style.display = m === "library" ? "none" : "block";
-  document.getElementById("forgeBtn").textContent = m === "morph"
-    ? "🎙️ 录 12s 本人声纹并用 ElevenLabs 生成 3 组样本"
-    : "✨ 用 ElevenLabs 直接生成 3 组声音样本";
+  _updateForgeBtnLabel();
   if (m === "library") {
     await loadSavedElevenVoices();
   }
@@ -271,8 +298,13 @@ async function loadSavedElevenVoices() {
 
 async function refresh() {
   try {
-    const r = await fetch("/api/state");
-    state = await r.json();
+    const r = await fetch("/api/state", {cache: "no-store"});
+    const next = await r.json();
+    if (next.ui_version && next.ui_version !== UI_VER) {
+      location.reload();
+      return;
+    }
+    state = next;
     render();
   } catch (_) {}
 }
@@ -293,8 +325,12 @@ function render() {
   }
   document.getElementById("micOnboardBtn").className = "act" + (state.mic_source === "auto" ? " sel" : "");
   document.getElementById("micHeadsetBtn").className = "act" + (state.mic_source === "headset" ? " sel" : "");
-  document.getElementById("bankFemaleBtn").className = "act" + (state.gender_bank === "female" ? " sel" : "");
-  document.getElementById("bankMaleBtn").className = "act" + (state.gender_bank === "male" ? " sel" : "");
+  const fBankBtn = document.getElementById("bankFemaleBtn");
+  const mBankBtn = document.getElementById("bankMaleBtn");
+  fBankBtn.className = "act" + (state.gender_bank === "female" ? " sel" : "");
+  mBankBtn.className = "act" + (state.gender_bank === "male" ? " sel" : "");
+  fBankBtn.textContent = (state.gender_bank === "female" ? "✓ " : "") + "👩 我是女声 (青/中/老年女)";
+  mBankBtn.textContent = (state.gender_bank === "male" ? "✓ " : "") + "👨 我是男声 (青/中/老年男)";
   const shiftTxt = (state.applied_shift_st >= 0 ? "+" : "") + state.applied_shift_st + "st";
   document.getElementById("meterLabel").textContent = `IN:${state.in_peak_db}dB | OUT:${state.out_peak_db}dB | 基频:${state.speaker_f0_hz}Hz(${state.speaker_gender} ${shiftTxt})`;
 
@@ -337,8 +373,12 @@ async function triggerLaugh() {
   document.getElementById("statusMsg").textContent = d.message;
 }
 async function setGenderBank(bank) {
-  await fetch("/api/gender_bank", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({bank})});
-  refresh();
+  const r = await fetch("/api/gender_bank", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({bank})});
+  state = await r.json();
+  render();
+  document.getElementById("statusMsg").textContent = bank === "male"
+    ? "已切至【男声说话人年龄组】（少年/叔音/老者）；若你是女声想变真男声，请用下方 ElevenLabs 捏声。"
+    : "已切至【女声说话人年龄组】（少女/熟女/老妪）。";
 }
 async function setStsMode(enabled) {
   await fetch("/api/forge/sts_mode", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled})});
@@ -486,7 +526,7 @@ async function setMicSrc(src) {
   refresh();
 }
 
-setTargetGender("male");
+setTargetGender("male", true);
 setInterval(refresh, 1000);
 refresh();
 </script>
@@ -702,8 +742,10 @@ class DockStateController:
         with self.lock:
             vis = self.pipeline.visible_slots()
             return {
+                "ui_version": "20261222-v3",
                 "ic_mode": self.pipeline.crossfader.target_ic,
                 "gender_bank": self.pipeline.gender_bank,
+                "swap_dir": "m2f" if self.pipeline.gender_bank == "male" else "f2m",
                 "active_slot": self.pipeline.active_slot_id,
                 "custom_sts_enabled": self.pipeline.custom_sts_enabled,
                 "custom_voice_id": self.custom_voice_id,
@@ -743,6 +785,7 @@ def make_handler(ctrl: DockStateController):
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -756,6 +799,7 @@ def make_handler(ctrl: DockStateController):
                 raw = TOUCH_UI_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -781,6 +825,13 @@ def make_handler(ctrl: DockStateController):
             if self.path == "/api/gender_bank":
                 with ctrl.lock:
                     ctrl.pipeline.set_gender_bank(str(data.get("bank", "female")))
+                self._send_json(ctrl.snapshot())
+                return
+            if self.path == "/api/swap_dir":
+                # Backward-compatible handler if an older cached tab clicks swap_dir before hard reload
+                d = str(data.get("dir", "f2m"))
+                with ctrl.lock:
+                    ctrl.pipeline.set_gender_bank("male" if d == "m2f" else "female")
                 self._send_json(ctrl.snapshot())
                 return
             if self.path == "/api/slot":

@@ -30,7 +30,8 @@ def test_controller_initializes_with_same_gender_age_tiers():
         "custom_forged",
     ]
 
-    # Switch to male bank and verify male age tiers replace female age tiers
+    # Switch to male bank even from a shared slot (like pop_harmony) and verify active_slot switches immediately
+    ctrl.pipeline.active_slot_id = "pop_harmony"
     ctrl.pipeline.set_gender_bank("male")
     snap_male = ctrl.snapshot()
     male_ids = [s["slot_id"] for s in snap_male["slots"]]
