@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional
 from edge.alsa_duplex import AlsaDuplexRunner
 from edge.audio_devices import list_alsa_devices, select_io_pair
 from edge.dsp_pipeline import EdgeVoicePipeline, VoiceSlot
+import os
 
 
 TOUCH_UI_HTML = """<!doctype html>
@@ -170,7 +171,27 @@ refresh();
 
 class DockStateController:
     def __init__(self, start_audio: bool = True, initial_vol_pct: int = 35) -> None:
-        self.pipeline = EdgeVoicePipeline(sample_rate=48000)
+        self.npu_rvc = None
+        cv_p = "models/contentvec_int8.onnx"
+        f0_p = "models/swift.onnx"
+        rknn_p = "models/husband_16.fp16.rknn"
+        if os.path.exists(cv_p) and os.path.exists(f0_p) and os.path.exists(rknn_p):
+            try:
+                from edge.rvc_npu_worker import NpuRvcWorker
+                self.npu_rvc = NpuRvcWorker(cv_p, f0_p, rknn_p, hop_ms=120, target_sr=48000)
+                print("[khadas-voice-dock] Loaded RK3588 NPU RVC engine:", rknn_p)
+            except Exception as exc:
+                print("[khadas-voice-dock] NPU RVC load skipped:", exc)
+
+        def _vc_hook(audio_48k, slot, _emo):
+            if self.npu_rvc is not None and slot.slot_id in ("gender_swap", "frost_deathlord", "goblin", "custom_forged"):
+                return self.npu_rvc.push_and_pull(audio_48k, slot.pitch_semitones)
+            return self.pipeline.pitch_shifter.process(audio_48k, slot.pitch_semitones)
+
+        self.pipeline = EdgeVoicePipeline(
+            sample_rate=48000,
+            vc_fn=_vc_hook if self.npu_rvc is not None else None,
+        )
         self.lock = threading.Lock()
         self.last_forge_prompt: str = ""
         self.hw_volume_pct: int = max(10, min(75, initial_vol_pct))
