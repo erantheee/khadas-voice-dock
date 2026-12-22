@@ -65,8 +65,23 @@ class AlsaDuplexRunner:
 
     def _run(self) -> None:
         asound = ctypes.CDLL("libasound.so.2")
+        asound.snd_strerror.argtypes = [ctypes.c_int]
         asound.snd_strerror.restype = ctypes.c_char_p
+        asound.snd_pcm_open.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        asound.snd_pcm_open.restype = ctypes.c_int
+        asound.snd_pcm_close.argtypes = [ctypes.c_void_p]
+        asound.snd_pcm_close.restype = ctypes.c_int
+        asound.snd_pcm_set_params.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+        asound.snd_pcm_set_params.restype = ctypes.c_int
+        asound.snd_pcm_prepare.argtypes = [ctypes.c_void_p]
+        asound.snd_pcm_prepare.restype = ctypes.c_int
+        asound.snd_pcm_start.argtypes = [ctypes.c_void_p]
+        asound.snd_pcm_start.restype = ctypes.c_int
+        asound.snd_pcm_recover.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        asound.snd_pcm_recover.restype = ctypes.c_int
+        asound.snd_pcm_readi.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
         asound.snd_pcm_readi.restype = ctypes.c_long
+        asound.snd_pcm_writei.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
         asound.snd_pcm_writei.restype = ctypes.c_long
 
         cap_handle = ctypes.c_void_p()
