@@ -12,6 +12,7 @@ Built-in Base Slots + Cloud Custom Slot:
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional
@@ -269,9 +270,20 @@ class StreamingPitchShifter:
 
 
 class PopHarmonyEngine:
-    """Real-time Auto-Tune (C-Major pentatonic/pop scale snap) + 3-voice Pop Harmony (+4st, +7st, +12st)."""
+    """Real-time Speech-to-Singing Engine.
 
-    _C_MAJOR_PCS = np.array([0, 2, 4, 5, 7, 9, 11], dtype=np.float32)
+    Forces flat spoken F0 onto a randomized Pop melody progression (with natural 5.5Hz
+    singer vibrato) whenever a phrase is spoken, then layers +4st (major 3rd), +7st (5th),
+    and +12st (octave air) luxury harmonies so every sentence comes out sung.
+    """
+
+    # Classic Pop vocal melody motifs in MIDI notes (C4=60 .. A4=69)
+    _MELODY_MOTIFS = [
+        [64, 67, 69, 67, 65, 64, 62, 60],  # 3-5-6-5-4-3-2-1 (uplifting Pop chorus)
+        [69, 67, 64, 67, 69, 72, 71, 69],  # 6-5-3-5-6-1'-7-6 (emotional ballad)
+        [60, 64, 67, 72, 71, 67, 69, 64],  # 1-3-5-1'-7-5-6-3 (arpeggio pop hook)
+        [67, 69, 72, 69, 67, 64, 65, 67],  # 5-6-1'-6-5-3-4-5 (upbeat R&B/Pop)
+    ]
 
     def __init__(self, sample_rate: int = 48000) -> None:
         self.sr = sample_rate
@@ -280,43 +292,71 @@ class PopHarmonyEngine:
         self._third_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
         self._fifth_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
         self._oct_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
+        self._smooth_f0 = 155.0
         self._smooth_shift = 0.0
+        self._motif_idx = 0
+        self._note_idx = 0
+        self._note_samples = 0
+        self._note_dur_samples = int(0.32 * sample_rate)  # ~320ms per sung syllable/beat
+        self._silence_blocks = 0
+        self._vib_phase = 0.0
 
-    def _estimate_autotune_shift(self, x: np.ndarray) -> float:
+    def _estimate_singing_shift(self, x: np.ndarray) -> float:
         n = len(x)
         self._ring = np.roll(self._ring, -n)
         self._ring[-n:] = x
-        # Downsample 4x (12kHz) for <0.2ms ACF pitch detection
-        ds = self._ring[::4]
+        ds = self._ring[::4]  # 12kHz
         rms = float(np.sqrt(np.mean(ds * ds)))
-        if rms < 0.012:
+
+        if rms < 0.010:
+            self._silence_blocks += 1
+            if self._silence_blocks == 25:  # ~250ms pause -> pick a new random Pop melody motif!
+                self._motif_idx = (self._motif_idx + int(time.time_ns() % 3) + 1) % len(self._MELODY_MOTIFS)
+                self._note_idx = 0
+                self._note_samples = 0
             return self._smooth_shift
-        min_lag = int(12000 / 420)  # 28
-        max_lag = int(12000 / 75)   # 160
+
+        self._silence_blocks = 0
+        self._note_samples += n
+        if self._note_samples >= self._note_dur_samples:
+            self._note_samples = 0
+            self._note_idx = (self._note_idx + 1) % len(self._MELODY_MOTIFS[self._motif_idx])
+
+        # Estimate current spoken F0
+        min_lag = int(12000 / 420)
+        max_lag = int(12000 / 75)
         acf = np.correlate(ds, ds, mode="full")[len(ds) - 1 :]
-        if acf[0] <= 1e-8:
-            return self._smooth_shift
-        seg = acf[min_lag:max_lag]
-        best_idx = int(np.argmax(seg))
-        if seg[best_idx] / acf[0] < 0.42:
-            return self._smooth_shift
-        f0 = 12000.0 / (min_lag + best_idx)
-        midi = 69.0 + 12.0 * math.log2(max(f0, 50.0) / 440.0)
-        oct_base = math.floor(midi / 12.0) * 12.0
-        candidates = oct_base + self._C_MAJOR_PCS
-        nearest = float(candidates[int(np.argmin(np.abs(candidates - midi)))])
-        target_shift = float(np.clip(nearest - midi, -4.0, 4.0))
-        self._smooth_shift = 0.65 * self._smooth_shift + 0.35 * target_shift
+        if acf[0] > 1e-8:
+            seg = acf[min_lag:max_lag]
+            best_idx = int(np.argmax(seg))
+            if seg[best_idx] / acf[0] > 0.38:
+                f0 = 12000.0 / (min_lag + best_idx)
+                self._smooth_f0 = 0.72 * self._smooth_f0 + 0.28 * f0
+
+        spoken_midi = 69.0 + 12.0 * math.log2(max(self._smooth_f0, 60.0) / 440.0)
+        target_midi = float(self._MELODY_MOTIFS[self._motif_idx][self._note_idx])
+        # Keep target melody within comfortable vocal octave relative to speaker
+        while target_midi - spoken_midi > 12.0:
+            target_midi -= 12.0
+        while spoken_midi - target_midi > 7.0:
+            target_midi += 12.0
+
+        # Add natural 5.5Hz singer vibrato (+/- 0.25 semitone)
+        self._vib_phase = (self._vib_phase + 2.0 * math.pi * 5.5 * (n / self.sr)) % (2.0 * math.pi)
+        vibrato = 0.25 * math.sin(self._vib_phase)
+
+        target_shift = float(np.clip((target_midi - spoken_midi) + vibrato, -10.0, 14.0))
+        self._smooth_shift = 0.60 * self._smooth_shift + 0.40 * target_shift
         return self._smooth_shift
 
     def process(self, x: np.ndarray, mix: float) -> np.ndarray:
-        tune_st = self._estimate_autotune_shift(x)
+        tune_st = self._estimate_singing_shift(x)
         lead = self._lead_shifter.process(x, tune_st)
         third = self._third_shifter.process(x, tune_st + 4.0)
         fifth = self._fifth_shifter.process(x, tune_st + 7.0)
         oct_up = self._oct_shifter.process(x, tune_st + 12.0)
-        harmony = 0.46 * third + 0.36 * fifth + 0.18 * oct_up
-        return ((1.0 - 0.30 * mix) * lead + (0.62 * mix) * harmony).astype(np.float32)
+        harmony = 0.48 * third + 0.36 * fifth + 0.16 * oct_up
+        return ((1.0 - 0.35 * mix) * lead + (0.72 * mix) * harmony).astype(np.float32)
 
 
 class EdgeVoicePipeline:
