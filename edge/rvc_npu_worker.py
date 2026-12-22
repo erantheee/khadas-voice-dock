@@ -26,16 +26,20 @@ class NpuRvcWorker:
         contentvec_onnx: str,
         swift_onnx: str,
         rknn_path: str,
-        hop_ms: int = 120,
+        hop_ms: int = 80,
+        model_sr: int = 32000,
         target_sr: int = 48000,
     ) -> None:
         from rknnlite.api import RKNNLite
 
+        self.model_sr = model_sr
+        self.upp = model_sr // 100  # 320 for 32kHz, 480 for 48kHz
         self.target_sr = target_sr
-        self.hop_48k = int(target_sr * hop_ms / 1000)   # 5760 @ 120ms (RVC NPU takes ~102ms < 120ms)
-        self.hop_16k = int(16000 * hop_ms / 1000)       # 1920 @ 120ms
+        self.hop_48k = int(target_sr * hop_ms / 1000)
+        self.hop_model = int(model_sr * hop_ms / 1000)
+        self.hop_16k = int(16000 * hop_ms / 1000)
         self.win_16k = 2640                              # 165ms -> 8 ContentVec frames -> 16 RVC frames
-        self.sola_len = min(self.hop_48k // 3, int(0.020 * target_sr))
+        self.sola_len = min(self.hop_48k // 3, int(0.018 * target_sr))
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = 4
@@ -83,7 +87,7 @@ class NpuRvcWorker:
         total = len(f0_16) * upp
         f0_up = np.repeat(f0_16, upp)
         voiced = f0_up > 1.0
-        phase_inc = np.where(voiced, 2.0 * math.pi * f0_up / self.target_sr, 0.0)
+        phase_inc = np.where(voiced, 2.0 * math.pi * f0_up / self.model_sr, 0.0)
         phases = self._sin_phase + np.cumsum(phase_inc)
         self._sin_phase = float(phases[-1] % (2.0 * math.pi))
         sine = np.where(voiced, 0.1 * np.sin(phases), 0.0)
@@ -142,13 +146,20 @@ class NpuRvcWorker:
                     f0_16 = np.interp(np.linspace(0, max(1, len(f0_1d) - 1), 16), np.arange(len(f0_1d)), f0_1d).astype(np.float32)
 
                     pitch = self._hz_to_mel_coarse(f0_16)[None, :]
-                    source = self._build_harmonic_source(f0_16, upp=480)
+                    source = self._build_harmonic_source(f0_16, upp=self.upp)
                     out_wav = self.lite.inference(inputs=[phone, pitch, source, rnd])[0].reshape(-1)
 
-                    hop_out = np.tanh(out_wav[-self.hop_48k :].astype(np.float32) * 4.5) * 0.85
+                    hop_m = out_wav[-self.hop_model :].astype(np.float32)
+                    if self.model_sr != self.target_sr:
+                        x_old = np.arange(len(hop_m), dtype=np.float64)
+                        x_new = np.linspace(0, max(1, len(hop_m) - 1), self.hop_48k)
+                        hop_out = np.interp(x_new, x_old, hop_m).astype(np.float32)
+                    else:
+                        hop_out = hop_m
+                    hop_out = np.tanh(hop_out * 3.8) * 0.85
                     fade = np.linspace(0.0, 1.0, self.sola_len, dtype=np.float32)
                     hop_out[: self.sola_len] = self._sola_tail * (1.0 - fade) + hop_out[: self.sola_len] * fade
-                    self._sola_tail = out_wav[-self.sola_len :].copy()
+                    self._sola_tail = hop_out[-self.sola_len :].copy()
 
                 self.last_infer_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 with self._lock:

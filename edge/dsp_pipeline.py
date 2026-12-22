@@ -52,13 +52,13 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
-        name="巫妖王 (刀切清晰 · 冰冠双魂)",
+        name="巫妖王 (NPU 真神经模型 · 原版胸腔)",
         pitch_semitones=-6.5,
         target_f0_hz=0.0,
         formant_scale=0.82,
-        sub_octave_mix=0.28,  # Clean -0.35st + -12st subtle dual-soul blend (zero mud!)
-        chest_cut_hz=75.0,
-        reverb_wet=0.0,       # Replaced muddy hall reverb with crisp 18ms helm reflection
+        sub_octave_mix=0.0,   # Pure neural RVC output without DSP phasing
+        chest_cut_hz=60.0,
+        reverb_wet=0.08,      # Very light cold space tail
         transient_boost=0.0,
     ),
     "goblin": VoiceSlot(

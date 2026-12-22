@@ -234,16 +234,22 @@ class DockStateController:
         self._rec_chunks: list[np.ndarray] = []
         cv_p = "models/contentvec_int8.onnx"
         f0_p = "models/swift.onnx"
-        rknn_p = "models/husband_16.fp16.rknn"
+        rknn_lich = "models/lich_king_32k_16.fp16.rknn"
+        rknn_fallback = "models/husband_16.fp16.rknn"
+        rknn_p = rknn_lich if os.path.exists(rknn_lich) else rknn_fallback
+        model_sr = 32000 if rknn_p == rknn_lich else 48000
+        hop_ms = 90 if model_sr == 32000 else 120
         if os.path.exists(cv_p) and os.path.exists(f0_p) and os.path.exists(rknn_p):
             try:
                 from edge.rvc_npu_worker import NpuRvcWorker
-                self.npu_rvc = NpuRvcWorker(cv_p, f0_p, rknn_p, hop_ms=120, target_sr=48000)
-                print("[khadas-voice-dock] Loaded RK3588 NPU RVC engine:", rknn_p)
+                self.npu_rvc = NpuRvcWorker(cv_p, f0_p, rknn_p, hop_ms=hop_ms, model_sr=model_sr, target_sr=48000)
+                print(f"[khadas-voice-dock] Loaded RK3588 NPU RVC engine ({model_sr}Hz):", rknn_p)
             except Exception as exc:
                 print("[khadas-voice-dock] NPU RVC load skipped:", exc)
 
         def _vc_hook(audio_48k, slot, _emo, shift_st, formant):
+            if self.npu_rvc is not None and slot.slot_id == "frost_deathlord":
+                return self.npu_rvc.push_and_pull(audio_48k, shift_st)
             if slot.harmony_mix > 0.01:
                 return self.pipeline.pop_harmony.process(audio_48k, slot.harmony_mix)
             return self.pipeline.pitch_shifter.process(audio_48k, shift_st, formant_scale=formant)
