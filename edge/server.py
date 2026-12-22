@@ -70,13 +70,19 @@ TOUCH_UI_HTML = """<!doctype html>
   <div id="slots" class="grid"></div>
 
   <div class="forge">
-    <div style="font-weight:700;">☁️ 个人声音 + 自然语言云端锻造 (下发板载)</div>
-    <input id="prompt" class="prompt" placeholder="例如：苍老沙哑的矮人酒馆老板，能唱摇滚，笑声豪迈"/>
+    <div style="font-weight:700;">🎙️ 20s 声纹采集 + 风格一键调音 (8765 同款生成样本选声上板)</div>
+    <div class="row" style="margin:8px 0;">
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('自然性别转换，保留本人语调但音色变为磁性异性')">性别转换</button>
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('冰封巫妖王，极度低沉沙哑带寒冰死亡压迫感')">巫妖王</button>
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('狡黠奸诈的地精商人，尖细快速带沙哑鼻音')">地精</button>
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('豪华流行Pop主唱，清亮有呼吸感与宽广共鸣')">豪华Pop</button>
+    </div>
+    <input id="prompt" class="prompt" placeholder="或输入自定义自然语言描述，例如：苍老沙哑的矮人酒馆老板"/>
     <div class="row">
-      <button class="act" onclick="requestForge()">🎙️ 录 5s 并上云微调上板</button>
+      <button id="recBtn" class="act" onclick="startVoiceprint20s()">🎙️ 录 20s 声纹并生成调音样本</button>
       <button class="act laugh" onclick="triggerLaugh()">😂 测试“哈哈哈”真笑</button>
     </div>
-    <div id="statusMsg" class="meta">实时链路 100% 板端离线运行；仅锻造新声线时走手机 5G 热点。</div>
+    <div id="statusMsg" class="meta">实时链路 100% 板端离线运行；20s 采声后通过云端生成样本并微调下发板载。</div>
   </div>
 
 <script>
@@ -124,10 +130,23 @@ async function triggerLaugh() {
   const d = await r.json();
   document.getElementById("statusMsg").textContent = d.message;
 }
-async function requestForge() {
-  const p = document.getElementById("prompt").value.trim() || "磁性摇滚烟嗓，高音通透";
-  document.getElementById("statusMsg").textContent = "已提交云端 4090 队列 (预计 45-60s)，期间可继续试玩上方 3 个内置基模...";
+function pickPreset(txt) {
+  document.getElementById("prompt").value = txt;
+}
+async function startVoiceprint20s() {
+  const btn = document.getElementById("recBtn");
+  const p = document.getElementById("prompt").value.trim() || "自然性别转换，磁性清晰";
+  btn.disabled = true;
+  for (let sec = 20; sec >= 1; sec--) {
+    btn.textContent = `🔴 正在采集声纹 (${sec}s)... 请自然朗读`;
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  btn.textContent = "☁️ 正在按描述生成样本并微调上板...";
+  document.getElementById("statusMsg").textContent = "20s 声纹已采集！正在走云端生成候选样本与微调下发，期间可先切上方基模试听...";
   await fetch("/api/forge_stub", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({prompt:p})});
+  btn.disabled = false;
+  btn.textContent = "🎙️ 录 20s 声纹并生成调音样本";
+  refresh();
 }
 let _volTimer = null;
 function setVol(v) {

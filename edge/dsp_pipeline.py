@@ -1,15 +1,12 @@
 """On-device <95ms real-time streaming audio pipeline for Khadas Edge2.
 
-Modules implemented in streaming sample-accurate numpy/scipy DSP + pluggable RVC hook:
-1. Near-field gated denoiser + 2ms B-Box high-frequency (>4.5kHz) transient bypass
-   (latency-aligned to the voice conversion buffer so percussive drum hits stay crisp).
-2. 3 Built-in Base Presets + 1 Cloud-Forged Custom Slot:
-   - `velvet_vocal`: Cross-gender singing lead
-   - `frost_deathlord`: Sub-octave (-12st) harmonic layer + metallic helm resonance + cold plate
-   - `beat_trickster`: Crisp transient exciter for fast B-Box & TTRPG trickster
-   - `custom_forged`: Cloud 60s fine-tuned iSTFT-RVC weight + custom laugh bank
-3. 15ms equal-power IC <-> OOC crossfader with automatic loudness compensation (no stream restart).
-4. Acoustic emotion dynamic expander + paralinguistic laugh ducking mixer ("哈哈哈" -> real laugh clip).
+Built-in Base Slots + Cloud Custom Slot:
+1. `gender_swap`   : Natural pitch (+5.5st) + chest-cut / breath-presence formant EQ
+2. `frost_deathlord`: Lich King (-3.5st + sub-octave harmonic layer + metallic helm EQ + cold plate)
+3. `goblin`        : Sly pinched-throat Goblin (+6.5st + 2.2kHz nasal peak + gritty saturation + B-Box)
+4. `pop_harmony`   : Luxury Pop Singer — real-time F0 tracker + C-major scale Auto-Tune snap
+                     + 3-voice Pop Harmony (+0st lead, +4st major 3rd, +7st 5th) + concert delay/reverb
+5. `custom_forged` : 20s voiceprint -> Cloud ElevenLabs/4090 fast fine-tuned RVC + real laugh bank
 """
 
 from __future__ import annotations
@@ -22,8 +19,68 @@ from typing import Callable, Dict, Optional
 import numpy as np
 
 
+@dataclass
+class VoiceSlot:
+    slot_id: str
+    name: str
+    pitch_semitones: float = 0.0
+    sub_octave_mix: float = 0.0
+    harmony_mix: float = 0.0  # >0 enables Auto-Tune + major 3rd/5th Pop harmony
+    nasal_peak_hz: float = 0.0
+    chest_cut_hz: float = 95.0
+    reverb_wet: float = 0.08
+    transient_boost: float = 1.0
+    onnx_model_path: Optional[str] = None
+    laugh_clips: Dict[str, np.ndarray] = field(default_factory=dict)
+
+
+DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
+    "gender_swap": VoiceSlot(
+        slot_id="gender_swap",
+        name="性别转换 (男⇄女自然变声)",
+        pitch_semitones=5.2,
+        chest_cut_hz=230.0,
+        reverb_wet=0.10,
+        transient_boost=1.05,
+    ),
+    "frost_deathlord": VoiceSlot(
+        slot_id="frost_deathlord",
+        name="巫妖王 (Frost Deathlord)",
+        pitch_semitones=-3.5,
+        sub_octave_mix=0.34,
+        chest_cut_hz=70.0,
+        reverb_wet=0.30,
+        transient_boost=1.15,
+    ),
+    "goblin": VoiceSlot(
+        slot_id="goblin",
+        name="地精 (Goblin / B-Box)",
+        pitch_semitones=6.5,
+        nasal_peak_hz=2200.0,
+        chest_cut_hz=290.0,
+        reverb_wet=0.05,
+        transient_boost=1.65,
+    ),
+    "pop_harmony": VoiceSlot(
+        slot_id="pop_harmony",
+        name="豪华和声 Pop 歌手 (Auto-Tune)",
+        pitch_semitones=0.0,
+        harmony_mix=0.72,
+        chest_cut_hz=120.0,
+        reverb_wet=0.28,
+        transient_boost=1.10,
+    ),
+    "custom_forged": VoiceSlot(
+        slot_id="custom_forged",
+        name="云端定制声线 (20s 采声)",
+        pitch_semitones=0.0,
+        reverb_wet=0.12,
+        transient_boost=1.10,
+    ),
+}
+
+
 def _biquad_highpass_coeffs(cutoff_hz: float, sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
-    """2nd-order Butterworth high-pass biquad coefficients (pure NumPy, zero scipy startup cost)."""
     w0 = 2.0 * math.pi * cutoff_hz / sample_rate
     cos_w0 = math.cos(w0)
     alpha = math.sin(w0) / math.sqrt(2.0)
@@ -33,9 +90,18 @@ def _biquad_highpass_coeffs(cutoff_hz: float, sample_rate: int) -> tuple[np.ndar
     return b, a
 
 
+def _biquad_peaking_coeffs(center_hz: float, q: float, gain_db: float, sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
+    A = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * math.pi * center_hz / sample_rate
+    alpha = math.sin(w0) / (2.0 * q)
+    cos_w0 = math.cos(w0)
+    a0 = 1.0 + alpha / A
+    b = np.array([1.0 + alpha * A, -2.0 * cos_w0, 1.0 - alpha * A], dtype=np.float64) / a0
+    a = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha / A) / a0], dtype=np.float64)
+    return b, a
+
+
 def _biquad_filter(x: np.ndarray, b: np.ndarray, a: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Direct-Form II Transposed streaming biquad filter (NumPy-fast for 480-sample blocks)."""
-    # Try scipy C implementation if available, otherwise fast local loop
     try:
         from scipy.signal import lfilter
         y, zf = lfilter(b, a, x, zi=z)
@@ -54,59 +120,8 @@ def _biquad_filter(x: np.ndarray, b: np.ndarray, a: np.ndarray, z: np.ndarray) -
         return y, np.array([z0, z1], dtype=np.float64)
 
 
-@dataclass
-class VoiceSlot:
-    slot_id: str
-    name: str
-    pitch_semitones: float = 0.0
-    sub_octave_mix: float = 0.0
-    helm_resonance: float = 0.0
-    reverb_wet: float = 0.08
-    transient_boost: float = 1.0
-    onnx_model_path: Optional[str] = None
-    laugh_clips: Dict[str, np.ndarray] = field(default_factory=dict)
-
-
-DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
-    "velvet_vocal": VoiceSlot(
-        slot_id="velvet_vocal",
-        name="Velvet Vocal (歌手基模)",
-        pitch_semitones=12.0,
-        reverb_wet=0.14,
-        transient_boost=1.05,
-    ),
-    "frost_deathlord": VoiceSlot(
-        slot_id="frost_deathlord",
-        name="Frost Deathlord (冰封巫妖领主)",
-        pitch_semitones=-4.0,
-        sub_octave_mix=0.30,
-        helm_resonance=0.45,
-        reverb_wet=0.28,
-        transient_boost=1.15,
-    ),
-    "beat_trickster": VoiceSlot(
-        slot_id="beat_trickster",
-        name="Beat Trickster (律动怪杰 / B-Box)",
-        pitch_semitones=3.0,
-        reverb_wet=0.06,
-        transient_boost=1.65,
-    ),
-    "custom_forged": VoiceSlot(
-        slot_id="custom_forged",
-        name="Custom Forged (云端定制声线)",
-        pitch_semitones=0.0,
-        reverb_wet=0.12,
-        transient_boost=1.10,
-    ),
-}
-
-
 class BBoxTransientDetector:
-    """2ms fast-vs-slow envelope transient detector + >4.5kHz high-pass isolator.
-
-    Preserves B-Box kicks/hi-hats/snares (`b`, `ts`, `k`, `pf`) that speech denoisers
-    and 20ms ContentVec frames would otherwise smear into dull speech syllables.
-    """
+    """2ms fast-vs-slow envelope transient detector + >4.5kHz high-pass isolator."""
 
     def __init__(self, sample_rate: int = 48000, align_delay_samples: int = 0) -> None:
         self.sr = sample_rate
@@ -114,7 +129,10 @@ class BBoxTransientDetector:
         self._hp_zi = np.zeros(2, dtype=np.float64)
         self._fast_env = 0.0
         self._slow_env = 1e-4
-        self._delay_line: deque[float] = deque([0.0] * max(0, align_delay_samples), maxlen=max(1, align_delay_samples) if align_delay_samples > 0 else None)
+        self._delay_line: deque[float] = deque(
+            [0.0] * max(0, align_delay_samples),
+            maxlen=max(1, align_delay_samples) if align_delay_samples > 0 else None,
+        )
         self._align_delay = align_delay_samples
 
     def process(self, x: np.ndarray) -> tuple[np.ndarray, float]:
@@ -125,7 +143,6 @@ class BBoxTransientDetector:
         self._fast_env = 0.35 * self._fast_env + 0.65 * blk_peak
         self._slow_env = 0.88 * self._slow_env + 0.12 * max(blk_mean, 1e-5)
         crest = self._fast_env / max(self._slow_env, 1e-4)
-        # Map percussive crest ratio (>2.6) to [0.0, 1.0] transient gate
         gate = float(np.clip((crest - 2.4) / 3.0, 0.0, 1.0)) if blk_peak > 0.008 else 0.0
         transient_band = (hp * gate).astype(np.float32)
 
@@ -144,7 +161,7 @@ class IcOocCrossfader:
 
     def __init__(self, sample_rate: int = 48000, fade_ms: float = 15.0) -> None:
         self._step = 1.0 / max(1, int(sample_rate * fade_ms / 1000.0))
-        self._ic_pos = 1.0  # 1.0 = IC, 0.0 = OOC
+        self._ic_pos = 1.0
         self.target_ic = True
 
     def mix(self, ic_audio: np.ndarray, ooc_audio: np.ndarray) -> np.ndarray:
@@ -157,7 +174,6 @@ class IcOocCrossfader:
         end_pos = float(np.clip(self._ic_pos + direction * self._step * n, 0.0, 1.0))
         ramp = np.linspace(self._ic_pos, end_pos, n, endpoint=True, dtype=np.float32)
         self._ic_pos = end_pos
-        # Equal-power sin/cos crossfade law prevents mid-transition loudness dip
         gain_ic = np.sin(ramp * (0.5 * math.pi))
         gain_ooc = np.cos(ramp * (0.5 * math.pi))
         return (ic_audio * gain_ic + ooc_audio * gain_ooc).astype(np.float32)
@@ -193,7 +209,6 @@ class LaughTriggerMixer:
         laugh_seg = np.zeros(n, dtype=np.float32)
         laugh_seg[:take] = self._active_clip[self._cursor : self._cursor + take]
 
-        # Smooth attack/release envelope on laugh overlay + 75% ducking on dry syllable reading
         env = np.zeros(n, dtype=np.float32)
         for i in range(take):
             pos = self._cursor + i
@@ -211,7 +226,7 @@ class LaughTriggerMixer:
 
 
 class StreamingPitchShifter:
-    """Zero-allocation ring-buffer dual-tap WSOLA-lite pitch shifter (~16ms group delay)."""
+    """Zero-allocation vectorized dual-tap WSOLA-lite pitch shifter (~16ms group delay)."""
 
     def __init__(self, sample_rate: int = 48000, window_samples: int = 1536) -> None:
         self.sr = sample_rate
@@ -230,7 +245,6 @@ class StreamingPitchShifter:
         blen = self.buf_len
         step = 1.0 - ratio
 
-        # Vectorized ring write
         idx_w = (self._wptr + np.arange(n)) % blen
         self._buf[idx_w] = x
 
@@ -254,6 +268,57 @@ class StreamingPitchShifter:
         return out.astype(np.float32)
 
 
+class PopHarmonyEngine:
+    """Real-time Auto-Tune (C-Major pentatonic/pop scale snap) + 3-voice Pop Harmony (+4st, +7st, +12st)."""
+
+    _C_MAJOR_PCS = np.array([0, 2, 4, 5, 7, 9, 11], dtype=np.float32)
+
+    def __init__(self, sample_rate: int = 48000) -> None:
+        self.sr = sample_rate
+        self._ring = np.zeros(2048, dtype=np.float32)
+        self._lead_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
+        self._third_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
+        self._fifth_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
+        self._oct_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
+        self._smooth_shift = 0.0
+
+    def _estimate_autotune_shift(self, x: np.ndarray) -> float:
+        n = len(x)
+        self._ring = np.roll(self._ring, -n)
+        self._ring[-n:] = x
+        # Downsample 4x (12kHz) for <0.2ms ACF pitch detection
+        ds = self._ring[::4]
+        rms = float(np.sqrt(np.mean(ds * ds)))
+        if rms < 0.012:
+            return self._smooth_shift
+        min_lag = int(12000 / 420)  # 28
+        max_lag = int(12000 / 75)   # 160
+        acf = np.correlate(ds, ds, mode="full")[len(ds) - 1 :]
+        if acf[0] <= 1e-8:
+            return self._smooth_shift
+        seg = acf[min_lag:max_lag]
+        best_idx = int(np.argmax(seg))
+        if seg[best_idx] / acf[0] < 0.42:
+            return self._smooth_shift
+        f0 = 12000.0 / (min_lag + best_idx)
+        midi = 69.0 + 12.0 * math.log2(max(f0, 50.0) / 440.0)
+        oct_base = math.floor(midi / 12.0) * 12.0
+        candidates = oct_base + self._C_MAJOR_PCS
+        nearest = float(candidates[int(np.argmin(np.abs(candidates - midi)))])
+        target_shift = float(np.clip(nearest - midi, -4.0, 4.0))
+        self._smooth_shift = 0.65 * self._smooth_shift + 0.35 * target_shift
+        return self._smooth_shift
+
+    def process(self, x: np.ndarray, mix: float) -> np.ndarray:
+        tune_st = self._estimate_autotune_shift(x)
+        lead = self._lead_shifter.process(x, tune_st)
+        third = self._third_shifter.process(x, tune_st + 4.0)
+        fifth = self._fifth_shifter.process(x, tune_st + 7.0)
+        oct_up = self._oct_shifter.process(x, tune_st + 12.0)
+        harmony = 0.46 * third + 0.36 * fifth + 0.18 * oct_up
+        return ((1.0 - 0.30 * mix) * lead + (0.62 * mix) * harmony).astype(np.float32)
+
+
 class EdgeVoicePipeline:
     """Unified <95ms streaming audio graph running on Khadas Edge2."""
 
@@ -266,29 +331,38 @@ class EdgeVoicePipeline:
         self.sr = sample_rate
         self.slots: Dict[str, VoiceSlot] = {k: v for k, v in DEFAULT_SLOTS.items()}
         self.active_slot_id: str = "frost_deathlord"
-        self.denoise_strength: float = 0.72  # dry/wet mix so breath & B-Box aren't choked
+        self.denoise_strength: float = 0.72
         self.gate_floor_linear: float = 10.0 ** (-48.0 / 20.0)
-        self.output_gain: float = 0.45  # Safe default monitor gain (prevents ear fatigue)
+        self.output_gain: float = 0.45
         self.bbox = BBoxTransientDetector(sample_rate, align_delay_samples=vc_align_delay_samples)
         self.crossfader = IcOocCrossfader(sample_rate, fade_ms=15.0)
         self.laugh_mixer = LaughTriggerMixer(sample_rate)
         self.pitch_shifter = StreamingPitchShifter(sample_rate)
+        self.pop_harmony = PopHarmonyEngine(sample_rate)
         self._vc_fn = vc_fn
-        # Sub-octave flip-flop state + simple feedback comb/reverb delay line for Deathlord helm
+
+        # Filter & FX states
         self._sub_phase = 1.0
         self._prev_sign = False
-        self._rev_buf = np.zeros(int(0.037 * sample_rate), dtype=np.float32)
+        self._rev_buf = np.zeros(int(0.058 * sample_rate), dtype=np.float32)
         self._rev_idx = 0
+        self._chest_zi = np.zeros(2, dtype=np.float64)
+        self._nasal_zi = np.zeros(2, dtype=np.float64)
         self._inject_demo_laugh_clips()
 
     def _inject_demo_laugh_clips(self) -> None:
-        """Synthesize distinct placeholder laugh cadence per slot until Cloud Forge replaces them."""
         t = np.linspace(0, 0.75, int(self.sr * 0.75), endpoint=False, dtype=np.float32)
         bursts = np.zeros_like(t)
         for st in (0.0, 0.17, 0.34, 0.52):
             mask = (t >= st) & (t < st + 0.12)
             bursts[mask] = np.sin(math.pi * (t[mask] - st) / 0.12)
-        for sid, f0 in [("velvet_vocal", 290.0), ("frost_deathlord", 98.0), ("beat_trickster", 210.0), ("custom_forged", 165.0)]:
+        for sid, f0 in [
+            ("gender_swap", 275.0),
+            ("frost_deathlord", 96.0),
+            ("goblin", 340.0),
+            ("pop_harmony", 262.0),
+            ("custom_forged", 170.0),
+        ]:
             sig = bursts * (0.28 * np.sin(2 * math.pi * f0 * t) + 0.14 * np.sin(2 * math.pi * f0 * 2.0 * t))
             self.slots[sid].laugh_clips["belly_laugh"] = sig.astype(np.float32)
 
@@ -317,7 +391,14 @@ class EdgeVoicePipeline:
 
     def _apply_character_fx(self, x: np.ndarray, slot: VoiceSlot, emotion_boost: float) -> np.ndarray:
         y = x.copy()
-        # Sub-octave harmonic generator (Lich King / Deathlord double-layered helm voice)
+        if slot.chest_cut_hz > 80.0:
+            cb, ca = _biquad_highpass_coeffs(slot.chest_cut_hz, self.sr)
+            y, self._chest_zi = _biquad_filter(y, cb, ca, self._chest_zi)
+
+        if slot.nasal_peak_hz > 200.0:
+            nb, na = _biquad_peaking_coeffs(slot.nasal_peak_hz, 2.2, 7.5, self.sr)
+            y, self._nasal_zi = _biquad_filter(y, nb, na, self._nasal_zi)
+
         if slot.sub_octave_mix > 0.01:
             sub = np.empty_like(y)
             for i, s in enumerate(y):
@@ -329,7 +410,6 @@ class EdgeVoicePipeline:
             mix = min(0.55, slot.sub_octave_mix * (0.85 + 0.3 * emotion_boost))
             y = (1.0 - 0.4 * mix) * y + mix * sub
 
-        # Short cold-plate comb reflection
         if slot.reverb_wet > 0.01:
             wet = min(0.45, slot.reverb_wet * (0.9 + 0.25 * emotion_boost))
             n_rev = len(self._rev_buf)
@@ -338,12 +418,11 @@ class EdgeVoicePipeline:
             for i, s in enumerate(y):
                 delayed = self._rev_buf[idx]
                 out[i] = s + wet * delayed
-                self._rev_buf[idx] = s + 0.36 * delayed
+                self._rev_buf[idx] = s + 0.40 * delayed
                 idx = (idx + 1) % n_rev
             self._rev_idx = idx
             y = out
 
-        # Soft tanh saturation limiter (-1 dBFS ceiling)
         return (0.89 * np.tanh(y * (1.0 + 0.25 * emotion_boost))).astype(np.float32)
 
     def process_block(self, pcm_in: np.ndarray) -> np.ndarray:
@@ -351,23 +430,20 @@ class EdgeVoicePipeline:
         clean_ooc = self._denoise_nearfield(x)
         transients, _ = self.bbox.process(x)
 
-        # Acoustic emotion intensity [0.0, 1.0] from vocal energy dynamics
         rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(clean_ooc * clean_ooc)) + 1e-6))
         emotion_boost = float(np.clip((rms_db + 34.0) / 22.0, 0.0, 1.0))
 
         slot = self.active_slot
         if self._vc_fn is not None:
             voiced = self._vc_fn(clean_ooc, slot, emotion_boost)
+        elif slot.harmony_mix > 0.01:
+            voiced = self.pop_harmony.process(clean_ooc, slot.harmony_mix)
         else:
-            # Built-in low-latency (<20ms) streaming pitch + timbre path until ONNX/RKNN weights mount
             voiced = self.pitch_shifter.process(clean_ooc, slot.pitch_semitones)
 
         ic_voice = self._apply_character_fx(voiced, slot, emotion_boost)
-        # Re-inject latency-aligned crisp B-Box percussive transients
         ic_voice = np.clip(ic_voice + transients * (0.45 * slot.transient_boost), -0.98, 0.98).astype(np.float32)
-        # Apply paralinguistic laugh ducking overlay if "哈哈哈" triggered
         ic_voice = self.laugh_mixer.mix(ic_voice)
 
         mixed = self.crossfader.mix(ic_voice, clean_ooc)
-        # Safe monitor ceiling (-3 dBFS peak clamp * user monitor gain)
         return np.clip(mixed * self.output_gain, -0.70, 0.70).astype(np.float32)
