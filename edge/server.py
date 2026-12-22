@@ -73,6 +73,7 @@ TOUCH_UI_HTML = """<!doctype html>
     <div class="row" style="margin-top:10px;">
       <button id="micOnboardBtn" class="act" style="background:#334155;" onclick="setMicSrc('auto')">🎤 专用/板载麦</button>
       <button id="micHeadsetBtn" class="act" style="background:#334155;" onclick="setMicSrc('headset')">🎧 临时用耳机麦</button>
+      <button id="swapDirBtn" class="act" style="background:#1e293b;" onclick="toggleSwapDir()">⇄ 变声方向: 女→男</button>
     </div>
   </div>
 
@@ -116,6 +117,7 @@ function render() {
   }
   document.getElementById("micOnboardBtn").style.background = state.mic_source === "auto" ? "#0284c7" : "#334155";
   document.getElementById("micHeadsetBtn").style.background = state.mic_source === "headset" ? "#0284c7" : "#334155";
+  document.getElementById("swapDirBtn").textContent = state.swap_dir === "m2f" ? "⇄ 变声方向: 男→女" : "⇄ 变声方向: 女→男";
   document.getElementById("meterLabel").textContent = `IN: ${state.in_peak_db}dB | OUT: ${state.out_peak_db}dB | 基频:${state.speaker_f0_hz}Hz(${state.speaker_gender} ${state.applied_shift_st>=0?'+':''}${state.applied_shift_st}st)`;
   const grid = document.getElementById("slots");
   grid.innerHTML = "";
@@ -212,6 +214,11 @@ async function setMicSrc(src) {
   await fetch("/api/input_source", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({source:src})});
   refresh();
 }
+async function toggleSwapDir() {
+  const next = (state.swap_dir === "m2f") ? "f2m" : "m2f";
+  await fetch("/api/swap_dir", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({dir:next})});
+  refresh();
+}
 setInterval(refresh, 1000);
 refresh();
 </script>
@@ -249,6 +256,7 @@ class DockStateController:
         self.last_forge_prompt: str = ""
         self.hw_volume_pct: int = max(10, min(75, initial_vol_pct))
         self.mic_source: str = "auto"  # "auto" (USB dynamic/onboard PDM) | "headset" (USB-C inline mic)
+        self.swap_dir: str = "f2m"     # "f2m" (female->male) | "m2f" (male->female)
         self.runner: Optional[AlsaDuplexRunner] = None
         self.pinned_in_name = "未检测到麦克风"
         self.pinned_out_name = "待插入 USB-C 耳机"
@@ -346,6 +354,7 @@ class DockStateController:
                 "loop_ms": self.runner.loop_ms if self.runner else 0.0,
                 "hw_volume_pct": self.hw_volume_pct,
                 "mic_source": self.mic_source,
+                "swap_dir": self.swap_dir,
                 "speaker_f0_hz": self.pipeline.speaker_f0_hz,
                 "speaker_gender": self.pipeline.speaker_gender,
                 "applied_shift_st": self.pipeline.applied_shift_st,
@@ -412,6 +421,23 @@ def make_handler(ctrl: DockStateController):
                 return
             if self.path == "/api/input_source":
                 ctrl.set_mic_source(str(data.get("source", "auto")))
+                self._send_json(ctrl.snapshot())
+                return
+            if self.path == "/api/swap_dir":
+                d = str(data.get("dir", "f2m"))
+                with ctrl.lock:
+                    ctrl.swap_dir = "m2f" if d == "m2f" else "f2m"
+                    gs = ctrl.pipeline.slots["gender_swap"]
+                    if ctrl.swap_dir == "m2f":
+                        gs.pitch_semitones = 7.5
+                        gs.formant_scale = 1.24
+                        gs.chest_cut_hz = 200.0
+                        gs.name = "性别转换 (男→女 · 零原声泄露)"
+                    else:
+                        gs.pitch_semitones = -7.5
+                        gs.formant_scale = 0.76
+                        gs.chest_cut_hz = 60.0
+                        gs.name = "性别转换 (女→男 · 零原声泄露)"
                 self._send_json(ctrl.snapshot())
                 return
             if self.path == "/api/record/start":

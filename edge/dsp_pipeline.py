@@ -42,24 +42,24 @@ class VoiceSlot:
 DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     "gender_swap": VoiceSlot(
         slot_id="gender_swap",
-        name="性别转换 (独立共振峰男⇄女)",
-        pitch_semitones=0.0,
-        target_f0_hz=220.0,
-        formant_scale=1.22,
-        chest_cut_hz=120.0,
-        reverb_wet=0.06,
-        transient_boost=1.05,
+        name="性别转换 (女→男 · 零原声泄露)",
+        pitch_semitones=-7.5,
+        target_f0_hz=0.0,    # Fixed locked shift (no mid-sentence gender flip!)
+        formant_scale=0.76,   # Deep male vocal tract
+        chest_cut_hz=60.0,    # Keep male chest low-end!
+        reverb_wet=0.05,
+        transient_boost=0.0,  # CRITICAL: NEVER mix dry >4.5kHz female sibilance back into male voice
     ),
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
         name="巫妖王 (浑厚低沉沙哑男声)",
-        pitch_semitones=-6.5,
-        target_f0_hz=92.0,
-        formant_scale=0.72,  # Deepens vocal tract resonance for rich gravelly male baritone
-        sub_octave_mix=0.22,
-        chest_cut_hz=60.0,
+        pitch_semitones=-9.0,
+        target_f0_hz=0.0,
+        formant_scale=0.72,
+        sub_octave_mix=0.20,
+        chest_cut_hz=55.0,
         reverb_wet=0.22,
-        transient_boost=1.10,
+        transient_boost=0.0,  # Keep Lich King pure dark without dry high-freq leak
     ),
     "goblin": VoiceSlot(
         slot_id="goblin",
@@ -556,7 +556,8 @@ class EdgeVoicePipeline:
             voiced = self.pitch_shifter.process(clean_ooc, shift_st, formant_scale=formant)
 
         ic_voice = self._apply_character_fx(voiced, slot, emotion_boost)
-        ic_voice = np.clip(ic_voice + transients * (0.40 * slot.transient_boost), -0.98, 0.98).astype(np.float32)
+        if slot.transient_boost > 0.01:
+            ic_voice = np.clip(ic_voice + transients * (0.40 * slot.transient_boost), -0.98, 0.98).astype(np.float32)
         ic_voice = self.laugh_mixer.mix(ic_voice)
 
         mixed = self.crossfader.mix(ic_voice, clean_ooc)
