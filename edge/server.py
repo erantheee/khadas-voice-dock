@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
+from edge.alsa_duplex import AlsaDuplexRunner
 from edge.audio_devices import list_alsa_devices, select_io_pair
 from edge.dsp_pipeline import EdgeVoicePipeline, VoiceSlot
 
@@ -53,6 +55,14 @@ TOUCH_UI_HTML = """<!doctype html>
 
   <button id="icBtn" class="icooc-btn" onclick="toggleIc()">⚔️ 一键切换 IC / OOC (当前: IC 入戏)</button>
 
+  <div class="forge" style="margin-bottom:12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <span style="font-weight:700;">🎧 安全监听音量: <span id="volLabel">35%</span></span>
+      <span id="meterLabel" class="meta" style="margin:0;">IN: -100dB | OUT: -100dB | 0.0ms</span>
+    </div>
+    <input id="volSlider" type="range" min="10" max="75" value="35" style="width:100%;margin-top:8px;" oninput="setVol(this.value)"/>
+  </div>
+
   <div id="slots" class="grid"></div>
 
   <div class="forge">
@@ -79,7 +89,12 @@ function render() {
   btn.className = state.ic_mode ? "icooc-btn" : "icooc-btn ooc";
   document.getElementById("modeLabel").textContent = state.ic_mode ? "IC · 角色入戏态 (<95ms 端侧)" : "OOC · 玩家场外原声 (报骰/规则)";
   btn.textContent = state.ic_mode ? "⚔️ 一键切 OOC 原声 (当前: IC 入戏)" : "🎭 一键切回 IC 角色 (当前: OOC 场外)";
-  document.getElementById("ioInfo").textContent = `输入: ${state.input_dev} | 输出: ${state.output_dev}`;
+  document.getElementById("ioInfo").textContent = `输入: ${state.input_dev} | 输出: ${state.output_dev} (${state.audio_running ? "LIVE" : "IDLE"})`;
+  if (state.hw_volume_pct !== undefined) {
+    document.getElementById("volLabel").textContent = state.hw_volume_pct + "%";
+    document.getElementById("volSlider").value = state.hw_volume_pct;
+  }
+  document.getElementById("meterLabel").textContent = `IN: ${state.in_peak_db}dB | OUT: ${state.out_peak_db}dB | ${state.loop_ms}ms`;
   const grid = document.getElementById("slots");
   grid.innerHTML = "";
   for (const s of state.slots) {
@@ -108,6 +123,15 @@ async function requestForge() {
   document.getElementById("statusMsg").textContent = "已提交云端 4090 队列 (预计 45-60s)，期间可继续试玩上方 3 个内置基模...";
   await fetch("/api/forge_stub", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({prompt:p})});
 }
+let _volTimer = null;
+function setVol(v) {
+  document.getElementById("volLabel").textContent = v + "%";
+  clearTimeout(_volTimer);
+  _volTimer = setTimeout(() => {
+    fetch("/api/volume", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({volume_pct:Number(v)})});
+  }, 80);
+}
+setInterval(refresh, 1000);
 refresh();
 </script>
 </body>
@@ -116,20 +140,68 @@ refresh();
 
 
 class DockStateController:
-    def __init__(self) -> None:
+    def __init__(self, start_audio: bool = True, initial_vol_pct: int = 35) -> None:
         self.pipeline = EdgeVoicePipeline(sample_rate=48000)
         self.lock = threading.Lock()
         self.last_forge_prompt: str = ""
+        self.hw_volume_pct: int = max(10, min(75, initial_vol_pct))
+        self.runner: Optional[AlsaDuplexRunner] = None
+        self.pinned_in_name = "未检测到麦克风"
+        self.pinned_out_name = "待插入 USB-C 耳机"
+        self._out_card: Optional[int] = None
+        if start_audio:
+            self.start_audio_loop()
 
-    def snapshot(self) -> Dict[str, Any]:
+    def _apply_safe_mixer(self, card: int, vol_pct: int) -> None:
+        vol_pct = max(10, min(75, int(vol_pct)))
+        self.hw_volume_pct = vol_pct
+        for ctrl in ("PCM", "Headphone", "Speaker", "Master"):
+            subprocess.run(["amixer", "-c", str(card), "sset", ctrl, f"{vol_pct}%", "unmute"], capture_output=True)
+        # Mute USB-C headset inline mic so only dedicated mic captures audio
+        subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "0%", "mute"], capture_output=True)
+
+    def start_audio_loop(self) -> None:
         caps, plays = list_alsa_devices()
         mic, hp = select_io_pair(caps, plays)
+        if mic:
+            self.pinned_in_name = f"{mic.hw_id} ({mic.card_id})"
+        if hp:
+            self.pinned_out_name = f"{hp.hw_id} ({hp.card_id})"
+            self._out_card = hp.card
+        # Only start live monitor when a real USB headset/DAC (non-HDMI/DP) is attached
+        if mic and hp and not any(k in hp.card_id.lower() for k in ("rockchipdp", "rockchiphdmi")):
+            self._apply_safe_mixer(hp.card, self.hw_volume_pct)
+            self.runner = AlsaDuplexRunner(
+                capture_hw=mic.hw_id,
+                playback_hw=hp.hw_id,
+                process_cb=self.pipeline.process_block,
+                sample_rate=48000,
+                block_frames=480,
+                in_channels=2,
+                out_channels=2,
+            )
+            self.runner.start()
+
+    def set_volume(self, vol_pct: int) -> None:
+        vol_pct = max(10, min(75, int(vol_pct)))
+        self.hw_volume_pct = vol_pct
+        if self._out_card is not None:
+            for ctrl in ("PCM", "Headphone", "Speaker", "Master"):
+                subprocess.run(["amixer", "-c", str(self._out_card), "sset", ctrl, f"{vol_pct}%", "unmute"], capture_output=True)
+
+    def snapshot(self) -> Dict[str, Any]:
         with self.lock:
             return {
                 "ic_mode": self.pipeline.crossfader.target_ic,
                 "active_slot": self.pipeline.active_slot_id,
-                "input_dev": f"{mic.hw_id} ({mic.card_id})" if mic else "未检测到麦克风",
-                "output_dev": f"{hp.hw_id} ({hp.card_id})" if hp else "待插入 USB-C 耳机",
+                "input_dev": self.pinned_in_name,
+                "output_dev": self.pinned_out_name,
+                "audio_running": bool(self.runner and self.runner.running),
+                "audio_error": self.runner.last_error if self.runner else "",
+                "in_peak_db": self.runner.in_peak_db if self.runner else -100.0,
+                "out_peak_db": self.runner.out_peak_db if self.runner else -100.0,
+                "loop_ms": self.runner.loop_ms if self.runner else 0.0,
+                "hw_volume_pct": self.hw_volume_pct,
                 "slots": [
                     {"slot_id": s.slot_id, "name": s.name, "pitch": s.pitch_semitones}
                     for s in self.pipeline.slots.values()
@@ -186,6 +258,10 @@ def make_handler(ctrl: DockStateController):
                     ok = ctrl.pipeline.trigger_paralinguistic_laugh(0.9)
                 msg = "已触发角色专属真笑切片混流" if ok else "当前槽位尚未加载真笑切片（待云端/基模包注入）"
                 self._send_json({"ok": ok, "message": msg})
+                return
+            if self.path == "/api/volume":
+                ctrl.set_volume(int(data.get("volume_pct", 35)))
+                self._send_json(ctrl.snapshot())
                 return
             if self.path == "/api/forge_stub":
                 with ctrl.lock:
