@@ -52,13 +52,13 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
-        name="巫妖王 (刀切清晰 · 冰冠双魂)",
-        pitch_semitones=-6.5,
+        name="巫妖王 (R3 自然胸腔版)",
+        pitch_semitones=-6.0,
         target_f0_hz=0.0,
-        formant_scale=0.82,
-        sub_octave_mix=0.28,  # Clean -0.35st + -12st subtle dual-soul blend (zero mud!)
-        chest_cut_hz=75.0,
-        reverb_wet=0.0,       # Replaced muddy hall reverb with crisp 18ms helm reflection
+        formant_scale=0.86,
+        sub_octave_mix=0.0,   # Disable -0.35st phasing layer that caused metallic robotic comb
+        chest_cut_hz=65.0,
+        reverb_wet=0.06,      # Very light natural room warmth
         transient_boost=0.0,
     ),
     "goblin": VoiceSlot(
@@ -433,7 +433,7 @@ class EdgeVoicePipeline:
         self.bbox = BBoxTransientDetector(sample_rate, align_delay_samples=vc_align_delay_samples)
         self.crossfader = IcOocCrossfader(sample_rate, fade_ms=15.0)
         self.laugh_mixer = LaughTriggerMixer(sample_rate)
-        self.pitch_shifter = RubberBandStream(sample_rate, finer_r3=False)  # R2-Short (~10ms latency, zero FIFO mismatch)
+        self.pitch_shifter = RubberBandStream(sample_rate, finer_r3=True)  # R3 Finer with sample-exact FIFO = minimal robotic artifacts
         self.lich_soul_shifter = RubberBandStream(sample_rate, finer_r3=False)
         self.pop_harmony = PopHarmonyEngine(sample_rate)
         self.hall_reverb = SmoothHallReverb(sample_rate)
