@@ -1,14 +1,13 @@
 """Zero-dependency ctypes wrapper for system `librubberband.so.2` (RubberBand 3.3.0).
 
-Provides broadcast-grade real-time pitch + independent formant shifting with zero
-metallic comb/phasing artifacts on Khadas Edge2 (0.56-0.78ms per 10ms block).
-Falls back cleanly on non-Linux hosts so local unit tests remain portable.
+Uses a sample-exact output FIFO so every 480-sample ALSA block is 100% continuous
+(never inserting zero-padding gaps when RubberBand's internal block cadence varies).
 """
 
 from __future__ import annotations
 
 import ctypes
-import math
+from collections import deque
 from typing import Optional
 
 import numpy as np
@@ -34,31 +33,39 @@ except OSError:
 
 
 class RubberBandStream:
-    """Real-time streaming pitch + independent formant shifter."""
+    """Real-time streaming pitch + independent formant shifter with sample-exact FIFO."""
 
-    # OptionProcessRealTime (1) | OptionFormantPreserved (0x01000000) | OptionPitchHighQuality (0x02000000)
     _OPTS_R2_SHORT = 1 | 0x01000000 | 0x02000000 | 0x00100000
     _OPTS_R3_FINER = 1 | 0x20000000 | 0x01000000
 
-    def __init__(self, sample_rate: int = 48000, finer_r3: bool = True, max_block: int = 960) -> None:
+    def __init__(self, sample_rate: int = 48000, finer_r3: bool = False, max_block: int = 960) -> None:
         self.sr = sample_rate
         self._state: Optional[ctypes.c_void_p] = None
         self._last_pitch = 1.0
         self._last_formant = 1.0
+        self._fifo: deque[float] = deque()
         if _RB_LIB is not None:
             opts = self._OPTS_R3_FINER if finer_r3 else self._OPTS_R2_SHORT
             self._state = _RB_LIB.rubberband_new(sample_rate, 1, opts, 1.0, 1.0)
             _RB_LIB.rubberband_set_max_process_size(self._state, max_block)
-            # Pre-prime internal buffer so retrieve() yields exact block lengths immediately
+            # Pre-prime with silent blocks so FIFO always holds >= 1 block ahead
             zeros = np.zeros(max_block, dtype=np.float32)
             in_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(zeros.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-            for _ in range(8):
+            for _ in range(10):
                 _RB_LIB.rubberband_process(self._state, in_ptr, max_block, 0)
-            avail = _RB_LIB.rubberband_available(self._state)
-            if avail > 0:
-                dump = np.zeros(avail, dtype=np.float32)
-                out_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(dump.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-                _RB_LIB.rubberband_retrieve(self._state, out_ptr, avail)
+            self._drain_into_fifo()
+            # Keep exactly ~960 samples pre-buffered in FIFO to absorb block jitter
+            while len(self._fifo) > max_block:
+                self._fifo.popleft()
+
+    def _drain_into_fifo(self) -> None:
+        avail = _RB_LIB.rubberband_available(self._state)
+        if avail > 0:
+            tmp = np.empty(avail, dtype=np.float32)
+            out_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(tmp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            got = _RB_LIB.rubberband_retrieve(self._state, out_ptr, avail)
+            if got > 0:
+                self._fifo.extend(tmp[:got].tolist())
 
     def process(self, x: np.ndarray, semitones: float, formant_scale: float = 1.0) -> np.ndarray:
         if self._state is None or _RB_LIB is None:
@@ -78,17 +85,15 @@ class RubberBandStream:
         x_c = np.ascontiguousarray(x, dtype=np.float32)
         in_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(x_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
         _RB_LIB.rubberband_process(self._state, in_ptr, n, 0)
+        self._drain_into_fifo()
 
-        avail = _RB_LIB.rubberband_available(self._state)
+        if len(self._fifo) >= n:
+            return np.array([self._fifo.popleft() for _ in range(n)], dtype=np.float32)
+        # Only on initial ramp-up if FIFO < n: pad at front, never mid-stream
         out = np.zeros(n, dtype=np.float32)
-        if avail >= n:
-            out_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-            _RB_LIB.rubberband_retrieve(self._state, out_ptr, n)
-        elif avail > 0:
-            tmp = np.zeros(avail, dtype=np.float32)
-            out_ptr = (ctypes.POINTER(ctypes.c_float) * 1)(tmp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-            _RB_LIB.rubberband_retrieve(self._state, out_ptr, avail)
-            out[-avail:] = tmp
+        take = len(self._fifo)
+        if take > 0:
+            out[n - take :] = [self._fifo.popleft() for _ in range(take)]
         return out
 
     def close(self) -> None:

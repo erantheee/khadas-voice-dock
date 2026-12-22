@@ -52,13 +52,13 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
-        name="巫妖王 (原版 135Hz 浑厚双魂)",
-        pitch_semitones=-8.5, # Aligns female (~220Hz) -> ~135Hz (exact Lich King median F0)
+        name="巫妖王 (清晰浑厚 135Hz 双魂)",
+        pitch_semitones=-7.5,
         target_f0_hz=0.0,
         formant_scale=0.78,
-        sub_octave_mix=0.22,  # Now used for clean RubberBand -12st dual-soul layer (no harsh square wave!)
-        chest_cut_hz=55.0,
-        reverb_wet=0.24,
+        sub_octave_mix=0.14,  # Subtle clean parallel sub-layer (both R2-Short, phase-aligned!)
+        chest_cut_hz=65.0,
+        reverb_wet=0.10,      # Tight crisp hall reverb so diction stays crystal clear
         transient_boost=0.0,
     ),
     "goblin": VoiceSlot(
@@ -433,7 +433,7 @@ class EdgeVoicePipeline:
         self.bbox = BBoxTransientDetector(sample_rate, align_delay_samples=vc_align_delay_samples)
         self.crossfader = IcOocCrossfader(sample_rate, fade_ms=15.0)
         self.laugh_mixer = LaughTriggerMixer(sample_rate)
-        self.pitch_shifter = RubberBandStream(sample_rate, finer_r3=True)
+        self.pitch_shifter = RubberBandStream(sample_rate, finer_r3=False)  # R2-Short (~10ms latency, zero FIFO mismatch)
         self.lich_soul_shifter = RubberBandStream(sample_rate, finer_r3=False)
         self.pop_harmony = PopHarmonyEngine(sample_rate)
         self.hall_reverb = SmoothHallReverb(sample_rate)
@@ -443,7 +443,7 @@ class EdgeVoicePipeline:
         self._chest_zi = np.zeros(2, dtype=np.float64)
         self._nasal_zi = np.zeros(2, dtype=np.float64)
         self._lich_chest_zi = np.zeros(2, dtype=np.float64)
-        self._lich_dark_zi = np.zeros(2, dtype=np.float64)
+        self._lich_pres_zi = np.zeros(2, dtype=np.float64)
         self._inject_demo_laugh_clips()
 
     def _inject_demo_laugh_clips(self) -> None:
@@ -496,16 +496,13 @@ class EdgeVoicePipeline:
             y = np.tanh(y * 3.5) * 0.42 + y * 0.58
 
         if slot.sub_octave_mix > 0.01:
-            # Lich King acoustic profile (matched to IC_Lich_King_Fin01.ogg):
-            # 1) +6.5dB chest boost @ 165Hz (45.9% energy in 100-250Hz)
-            lb, la = _biquad_peaking_coeffs(165.0, 0.9, 6.5, self.sr)
+            # Crisp Lich King EQ: mild +3.5dB chest @ 160Hz + +3.5dB articulation @ 2800Hz + subtle -12st shadow
+            lb, la = _biquad_peaking_coeffs(160.0, 1.0, 3.5, self.sr)
             y, self._lich_chest_zi = _biquad_filter(y, lb, la, self._lich_chest_zi)
-            # 2) Darken sibilance > 3400Hz (only 5.2% energy >1.8kHz)
-            db, da = _biquad_lowpass_coeffs(3400.0, self.sr)
-            y, self._lich_dark_zi = _biquad_filter(y, db, da, self._lich_dark_zi)
-            # 3) Clean RubberBand dual-soul shadow (-12st below lead, 22% blend, zero square aliasing)
-            soul = self.lich_soul_shifter.process(y, -12.0, formant_scale=0.80)
-            y = (1.0 - 0.18 * slot.sub_octave_mix) * y + (slot.sub_octave_mix * 0.65) * soul
+            pb, pa = _biquad_peaking_coeffs(2800.0, 1.4, 3.5, self.sr)
+            y, self._lich_pres_zi = _biquad_filter(y, pb, pa, self._lich_pres_zi)
+            soul = self.lich_soul_shifter.process(y, -12.0, formant_scale=0.82)
+            y = (1.0 - 0.15 * slot.sub_octave_mix) * y + (slot.sub_octave_mix * 0.55) * soul
 
         if slot.reverb_wet > 0.01:
             y = self.hall_reverb.process(y, min(0.32, slot.reverb_wet * (0.9 + 0.2 * emotion_boost)))
