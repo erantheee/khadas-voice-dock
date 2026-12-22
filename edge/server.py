@@ -236,17 +236,14 @@ class DockStateController:
             except Exception as exc:
                 print("[khadas-voice-dock] NPU RVC load skipped:", exc)
 
-        def _vc_hook(audio_48k, slot, _emo, shift_st):
-            # Only use husband_16.fp16.rknn on male-target slots; gender_swap/goblin/pop_harmony use fast adaptive DSP until dedicated .rknn weights are trained
-            if self.npu_rvc is not None and slot.slot_id in ("frost_deathlord",):
-                return self.npu_rvc.push_and_pull(audio_48k, shift_st)
+        def _vc_hook(audio_48k, slot, _emo, shift_st, formant):
             if slot.harmony_mix > 0.01:
                 return self.pipeline.pop_harmony.process(audio_48k, slot.harmony_mix)
-            return self.pipeline.pitch_shifter.process(audio_48k, shift_st)
+            return self.pipeline.pitch_shifter.process(audio_48k, shift_st, formant_scale=formant)
 
         self.pipeline = EdgeVoicePipeline(
             sample_rate=48000,
-            vc_fn=_vc_hook if self.npu_rvc is not None else None,
+            vc_fn=_vc_hook,
         )
         self.lock = threading.Lock()
         self.last_forge_prompt: str = ""

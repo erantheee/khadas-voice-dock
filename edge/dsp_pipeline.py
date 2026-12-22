@@ -19,6 +19,8 @@ from typing import Callable, Dict, Optional
 
 import numpy as np
 
+from edge.rubberband_shifter import RubberBandStream
+
 
 @dataclass
 class VoiceSlot:
@@ -26,8 +28,9 @@ class VoiceSlot:
     name: str
     pitch_semitones: float = 0.0
     target_f0_hz: float = 0.0  # >0 enables auto male/female speaker F0 detection & adaptive pitch shift
+    formant_scale: float = 1.0 # <1.0 deepens vocal tract (male), >1.0 brightens vocal tract (female/goblin)
     sub_octave_mix: float = 0.0
-    harmony_mix: float = 0.0  # >0 enables Auto-Tune + major 3rd/5th Pop harmony
+    harmony_mix: float = 0.0   # >0 enables Speech-to-Singing + 3-voice Pop harmony
     nasal_peak_hz: float = 0.0
     chest_cut_hz: float = 95.0
     reverb_wet: float = 0.08
@@ -39,47 +42,50 @@ class VoiceSlot:
 DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     "gender_swap": VoiceSlot(
         slot_id="gender_swap",
-        name="性别转换 (自适应男⇄女)",
+        name="性别转换 (独立共振峰男⇄女)",
         pitch_semitones=0.0,
-        target_f0_hz=225.0,  # Female target (if speaker >175Hz, auto-flips to 115Hz male!)
-        chest_cut_hz=210.0,
-        reverb_wet=0.10,
+        target_f0_hz=220.0,
+        formant_scale=1.22,
+        chest_cut_hz=120.0,
+        reverb_wet=0.06,
         transient_boost=1.05,
     ),
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
-        name="巫妖王 (自适应深沉男低音)",
-        pitch_semitones=-4.0,
-        target_f0_hz=92.0,   # Automatically shifts female (~220Hz -> -15st) or male (~125Hz -> -5st) down to 92Hz
-        sub_octave_mix=0.38,
-        chest_cut_hz=65.0,
-        reverb_wet=0.32,
-        transient_boost=1.15,
+        name="巫妖王 (浑厚低沉沙哑男声)",
+        pitch_semitones=-6.5,
+        target_f0_hz=92.0,
+        formant_scale=0.72,  # Deepens vocal tract resonance for rich gravelly male baritone
+        sub_octave_mix=0.22,
+        chest_cut_hz=60.0,
+        reverb_wet=0.22,
+        transient_boost=1.10,
     ),
     "goblin": VoiceSlot(
         slot_id="goblin",
         name="地精 (尖利嘶哑狡猾)",
         pitch_semitones=7.5,
-        target_f0_hz=315.0,
+        target_f0_hz=310.0,
+        formant_scale=1.32,
         nasal_peak_hz=2450.0,
-        chest_cut_hz=330.0,
+        chest_cut_hz=300.0,
         reverb_wet=0.04,
-        transient_boost=1.65,
+        transient_boost=1.55,
     ),
     "pop_harmony": VoiceSlot(
         slot_id="pop_harmony",
-        name="豪华和声 Pop 歌手 (每句开唱)",
+        name="豪华和声 Pop 歌手 (RubberBand 成曲)",
         pitch_semitones=0.0,
-        harmony_mix=0.82,
-        chest_cut_hz=110.0,
-        reverb_wet=0.30,
+        harmony_mix=0.78,
+        chest_cut_hz=100.0,
+        reverb_wet=0.22,
         transient_boost=1.10,
     ),
     "custom_forged": VoiceSlot(
         slot_id="custom_forged",
         name="云端定制声线 (20s 采声)",
         pitch_semitones=0.0,
-        reverb_wet=0.12,
+        reverb_wet=0.08,
         transient_boost=1.10,
     ),
 }
@@ -292,16 +298,15 @@ class PopHarmonyEngine:
     def __init__(self, sample_rate: int = 48000) -> None:
         self.sr = sample_rate
         self._ring = np.zeros(2048, dtype=np.float32)
-        self._lead_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
-        self._third_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
-        self._fifth_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
-        self._oct_shifter = StreamingPitchShifter(sample_rate, window_samples=1536)
+        self._lead_shifter = RubberBandStream(sample_rate, finer_r3=False)
+        self._third_shifter = RubberBandStream(sample_rate, finer_r3=False)
+        self._fifth_shifter = RubberBandStream(sample_rate, finer_r3=False)
         self._smooth_f0 = 155.0
         self._smooth_shift = 0.0
         self._motif_idx = 0
         self._note_idx = 0
         self._note_samples = 0
-        self._note_dur_samples = int(0.32 * sample_rate)  # ~320ms per sung syllable/beat
+        self._note_dur_samples = int(0.32 * sample_rate)
         self._silence_blocks = 0
         self._vib_phase = 0.0
 
@@ -355,12 +360,43 @@ class PopHarmonyEngine:
 
     def process(self, x: np.ndarray, mix: float) -> np.ndarray:
         tune_st = self._estimate_singing_shift(x)
-        lead = self._lead_shifter.process(x, tune_st)
-        third = self._third_shifter.process(x, tune_st + 4.0)
-        fifth = self._fifth_shifter.process(x, tune_st + 7.0)
-        oct_up = self._oct_shifter.process(x, tune_st + 12.0)
-        harmony = 0.48 * third + 0.36 * fifth + 0.16 * oct_up
-        return ((1.0 - 0.35 * mix) * lead + (0.72 * mix) * harmony).astype(np.float32)
+        lead = self._lead_shifter.process(x, tune_st, formant_scale=1.0)
+        third = self._third_shifter.process(x, tune_st + 4.0, formant_scale=1.0)
+        fifth = self._fifth_shifter.process(x, tune_st + 7.0, formant_scale=1.0)
+        harmony = 0.56 * third + 0.44 * fifth
+        return ((1.0 - 0.28 * mix) * lead + (0.65 * mix) * harmony).astype(np.float32)
+
+
+class SmoothHallReverb:
+    """4-tap prime-length modulated reverb with damping (no metallic single-comb ring)."""
+
+    def __init__(self, sample_rate: int = 48000) -> None:
+        primes_ms = (29.7, 37.1, 41.9, 53.3)
+        self._bufs = [np.zeros(int(sample_rate * ms / 1000.0), dtype=np.float32) for ms in primes_ms]
+        self._idxs = [0, 0, 0, 0]
+        self._lp = 0.0
+
+    def process(self, x: np.ndarray, wet: float) -> np.ndarray:
+        if wet <= 0.01:
+            return x
+        out = np.empty_like(x)
+        g_fb = 0.46
+        lp = self._lp
+        for i in range(len(x)):
+            xi = float(x[i])
+            acc = 0.0
+            for k in range(4):
+                buf = self._bufs[k]
+                idx = self._idxs[k]
+                d = float(buf[idx])
+                acc += d
+                buf[idx] = xi + g_fb * d * (1.0 if k % 2 == 0 else -1.0)
+                self._idxs[k] = (idx + 1) % len(buf)
+            # Soft high-cut damping on reverb tail to eliminate metallic sizzle
+            lp = 0.65 * lp + 0.35 * (acc * 0.25)
+            out[i] = xi + wet * lp
+        self._lp = lp
+        return out
 
 
 class EdgeVoicePipeline:
@@ -386,15 +422,14 @@ class EdgeVoicePipeline:
         self.bbox = BBoxTransientDetector(sample_rate, align_delay_samples=vc_align_delay_samples)
         self.crossfader = IcOocCrossfader(sample_rate, fade_ms=15.0)
         self.laugh_mixer = LaughTriggerMixer(sample_rate)
-        self.pitch_shifter = StreamingPitchShifter(sample_rate)
+        self.pitch_shifter = RubberBandStream(sample_rate, finer_r3=True)
         self.pop_harmony = PopHarmonyEngine(sample_rate)
+        self.hall_reverb = SmoothHallReverb(sample_rate)
         self._vc_fn = vc_fn
 
         # Filter & FX states
         self._sub_phase = 1.0
         self._prev_sign = False
-        self._rev_buf = np.zeros(int(0.058 * sample_rate), dtype=np.float32)
-        self._rev_idx = 0
         self._chest_zi = np.zeros(2, dtype=np.float64)
         self._nasal_zi = np.zeros(2, dtype=np.float64)
         self._inject_demo_laugh_clips()
@@ -446,8 +481,7 @@ class EdgeVoicePipeline:
         if slot.nasal_peak_hz > 200.0:
             nb, na = _biquad_peaking_coeffs(slot.nasal_peak_hz, 2.4, 9.5, self.sr)
             y, self._nasal_zi = _biquad_filter(y, nb, na, self._nasal_zi)
-            # Add sharp raspy vocal-fry grit for Goblin/creature timbre
-            y = np.tanh(y * 3.8) * 0.45 + y * 0.55
+            y = np.tanh(y * 3.5) * 0.42 + y * 0.58
 
         if slot.sub_octave_mix > 0.01:
             sub = np.empty_like(y)
@@ -457,23 +491,13 @@ class EdgeVoicePipeline:
                     self._sub_phase = -self._sub_phase
                 self._prev_sign = sign
                 sub[i] = abs(s) * self._sub_phase
-            mix = min(0.55, slot.sub_octave_mix * (0.85 + 0.3 * emotion_boost))
-            y = (1.0 - 0.4 * mix) * y + mix * sub
+            mix = min(0.26, slot.sub_octave_mix * (0.85 + 0.25 * emotion_boost))
+            y = (1.0 - 0.3 * mix) * y + mix * sub
 
         if slot.reverb_wet > 0.01:
-            wet = min(0.45, slot.reverb_wet * (0.9 + 0.25 * emotion_boost))
-            n_rev = len(self._rev_buf)
-            out = np.empty_like(y)
-            idx = self._rev_idx
-            for i, s in enumerate(y):
-                delayed = self._rev_buf[idx]
-                out[i] = s + wet * delayed
-                self._rev_buf[idx] = s + 0.40 * delayed
-                idx = (idx + 1) % n_rev
-            self._rev_idx = idx
-            y = out
+            y = self.hall_reverb.process(y, min(0.32, slot.reverb_wet * (0.9 + 0.2 * emotion_boost)))
 
-        return (0.89 * np.tanh(y * (1.0 + 0.25 * emotion_boost))).astype(np.float32)
+        return (0.92 * np.tanh(y * (1.0 + 0.2 * emotion_boost))).astype(np.float32)
 
     def _update_speaker_f0(self, x: np.ndarray) -> None:
         n = len(x)
@@ -494,17 +518,22 @@ class EdgeVoicePipeline:
             self.speaker_f0_hz = round(f0 if self.speaker_f0_hz <= 0.0 else (0.78 * self.speaker_f0_hz + 0.22 * f0), 1)
             self.speaker_gender = "女声" if self.speaker_f0_hz >= 172.0 else "男声"
 
-    def _compute_adaptive_shift(self, slot: VoiceSlot) -> float:
+    def _compute_adaptive_shift(self, slot: VoiceSlot) -> tuple[float, float]:
         if slot.target_f0_hz <= 0.0 or self.speaker_f0_hz <= 40.0:
             self.applied_shift_st = slot.pitch_semitones
-            return slot.pitch_semitones
+            return slot.pitch_semitones, slot.formant_scale
         target = slot.target_f0_hz
-        # For gender_swap: automatically flip target opposite to detected speaker gender
+        formant = slot.formant_scale
         if slot.slot_id == "gender_swap":
-            target = 115.0 if self.speaker_f0_hz >= 172.0 else 225.0
+            if self.speaker_f0_hz >= 172.0:
+                target = 108.0   # Female -> deep male
+                formant = 0.76   # Lengthen vocal tract so NO female timbre leaks through
+            else:
+                target = 225.0   # Male -> natural female
+                formant = 1.24   # Shorten vocal tract for female resonance
         shift = 12.0 * math.log2(target / self.speaker_f0_hz)
-        self.applied_shift_st = round(float(np.clip(shift, -15.0, 14.0)), 1)
-        return self.applied_shift_st
+        self.applied_shift_st = round(float(np.clip(shift, -14.0, 13.0)), 1)
+        return self.applied_shift_st, formant
 
     def process_block(self, pcm_in: np.ndarray) -> np.ndarray:
         x_raw = np.asarray(pcm_in, dtype=np.float32)
@@ -517,16 +546,16 @@ class EdgeVoicePipeline:
         emotion_boost = float(np.clip((rms_db + 34.0) / 22.0, 0.0, 1.0))
 
         slot = self.active_slot
-        shift_st = self._compute_adaptive_shift(slot)
+        shift_st, formant = self._compute_adaptive_shift(slot)
         if self._vc_fn is not None:
-            voiced = self._vc_fn(clean_ooc, slot, emotion_boost, shift_st)
+            voiced = self._vc_fn(clean_ooc, slot, emotion_boost, shift_st, formant)
         elif slot.harmony_mix > 0.01:
             voiced = self.pop_harmony.process(clean_ooc, slot.harmony_mix)
         else:
-            voiced = self.pitch_shifter.process(clean_ooc, shift_st)
+            voiced = self.pitch_shifter.process(clean_ooc, shift_st, formant_scale=formant)
 
         ic_voice = self._apply_character_fx(voiced, slot, emotion_boost)
-        ic_voice = np.clip(ic_voice + transients * (0.45 * slot.transient_boost), -0.98, 0.98).astype(np.float32)
+        ic_voice = np.clip(ic_voice + transients * (0.40 * slot.transient_boost), -0.98, 0.98).astype(np.float32)
         ic_voice = self.laugh_mixer.mix(ic_voice)
 
         mixed = self.crossfader.mix(ic_voice, clean_ooc)
