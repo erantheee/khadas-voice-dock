@@ -49,12 +49,10 @@ class NpuRvcWorker:
         self.cv_sess = ort.InferenceSession(contentvec_onnx, sess_options=so, providers=["CPUExecutionProvider"])
         self.f0_sess = ort.InferenceSession(swift_onnx, sess_options=so, providers=["CPUExecutionProvider"])
         self.cv_in = self.cv_sess.get_inputs()[0].name
-
-        self.lite = RKNNLite(verbose=False)
-        if self.lite.load_rknn(rknn_path) != 0:
-            raise RuntimeError(f"Failed to load RKNN model: {rknn_path}")
-        if self.lite.init_runtime(core_mask=RKNNLite.NPU_CORE_0_1_2) != 0:
-            raise RuntimeError("Failed to init RKNNLite 3-core NPU runtime")
+        self._rknn_path = rknn_path
+        self.lite = None
+        self._ready_ev = threading.Event()
+        self._init_err: Optional[Exception] = None
 
         self._in_ring_16k = np.zeros(self.win_16k, dtype=np.float32)
         self._in_accum_16k: deque[float] = deque(maxlen=self.hop_16k * 4)
@@ -70,6 +68,11 @@ class NpuRvcWorker:
 
         self._thread = threading.Thread(target=self._worker_loop, name="rvc-npu-worker", daemon=True)
         self._thread.start()
+        self._ready_ev.wait(timeout=10.0)
+        if self._init_err is not None:
+            raise self._init_err
+        self.underruns = 0
+        self._primed = False
 
     @staticmethod
     def _hz_to_mel_coarse(f0: np.ndarray) -> np.ndarray:
@@ -103,12 +106,36 @@ class NpuRvcWorker:
             if len(self._in_accum_16k) >= self.hop_16k:
                 self._event.set()
             n = len(block_48k)
+            if not self._primed:
+                if len(self._out_fifo) >= self.hop_48k:
+                    self._primed = True
+                else:
+                    return np.zeros_like(block_48k, dtype=np.float32)
             if len(self._out_fifo) >= n:
                 return np.array([self._out_fifo.popleft() for _ in range(n)], dtype=np.float32)
+            self.underruns += 1
         return np.zeros_like(block_48k, dtype=np.float32)
 
     def _worker_loop(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from rknnlite.api import RKNNLite
+
+        try:
+            self.lite = RKNNLite(verbose=False)
+            if self.lite.load_rknn(self._rknn_path) != 0:
+                raise RuntimeError(f"Failed to load RKNN model: {self._rknn_path}")
+            if self.lite.init_runtime(core_mask=RKNNLite.NPU_CORE_0_1_2) != 0:
+                raise RuntimeError("Failed to init RKNNLite 3-core NPU runtime")
+        except Exception as exc:
+            self._init_err = exc
+            self._ready_ev.set()
+            return
+        self._ready_ev.set()
+
         rnd = np.random.normal(0.0, 1.0, size=(1, 192, 16)).astype(np.float32)
+        feat_pool = ThreadPoolExecutor(max_workers=2)
+        prev_inputs = None
+
         while not self._stop.is_set():
             self._event.wait(timeout=0.05)
             self._event.clear()
@@ -123,50 +150,67 @@ class NpuRvcWorker:
                 self._in_ring_16k = np.roll(self._in_ring_16k, -len(hop16))
                 self._in_ring_16k[-len(hop16) :] = hop16
 
-                # Lower silence gate so normal headset speech isn't dropped
-                if float(np.sqrt(np.mean(self._in_ring_16k ** 2))) < 0.0008:
-                    hop_out = np.zeros(self.hop_48k, dtype=np.float32)
-                else:
-                    feats = self.cv_sess.run(None, {self.cv_in: self._in_ring_16k[None, :]})[0]
-                    feats8 = feats[:, -8:, :] if feats.shape[1] >= 8 else np.pad(feats, ((0, 0), (8 - feats.shape[1], 0), (0, 0)))
-                    phone = np.repeat(feats8, 2, axis=1).astype(np.float32)  # [1, 16, 768]
+                is_silent = float(np.sqrt(np.mean(self._in_ring_16k ** 2))) < 0.0008
+                if is_silent:
+                    if prev_inputs is not None:
+                        out_wav = self.lite.inference(inputs=prev_inputs)[0].reshape(-1)
+                        prev_inputs = None
+                        self._push_audio_hop(out_wav)
+                    with self._lock:
+                        self._out_fifo.extend([0.0] * self.hop_48k)
+                    continue
 
-                    f0_raw, conf = self.f0_sess.run(
-                        None,
-                        {
-                            "audio": self._in_ring_16k[None, :],
-                            "fmin": np.array(50.0, dtype=np.float32),
-                            "fmax": np.array(900.0, dtype=np.float32),
-                        },
-                    )
-                    f0_1d = f0_raw[0].astype(np.float32)
-                    f0_1d[conf[0] < 0.30] = 0.0
-                    if abs(shift_st) > 0.05:
-                        f0_1d = f0_1d * (2.0 ** (shift_st / 12.0))
-                    f0_16 = np.interp(np.linspace(0, max(1, len(f0_1d) - 1), 16), np.arange(len(f0_1d)), f0_1d).astype(np.float32)
+                wav_copy = self._in_ring_16k[None, :].copy()
+                fut_cv = feat_pool.submit(self.cv_sess.run, None, {self.cv_in: wav_copy})
+                fut_f0 = feat_pool.submit(
+                    self.f0_sess.run,
+                    None,
+                    {
+                        "audio": wav_copy,
+                        "fmin": np.array(50.0, dtype=np.float32),
+                        "fmax": np.array(900.0, dtype=np.float32),
+                    },
+                )
+                # Run RKNN on worker thread concurrently while feat_pool extracts next hop!
+                if prev_inputs is not None:
+                    out_wav = self.lite.inference(inputs=prev_inputs)[0].reshape(-1)
+                    self._push_audio_hop(out_wav)
 
-                    pitch = self._hz_to_mel_coarse(f0_16)[None, :]
-                    source = self._build_harmonic_source(f0_16, upp=self.upp)
-                    out_wav = self.lite.inference(inputs=[phone, pitch, source, rnd])[0].reshape(-1)
+                feats = fut_cv.result()[0]
+                f0_raw, conf = fut_f0.result()
+                feats8 = feats[:, -8:, :] if feats.shape[1] >= 8 else np.pad(feats, ((0, 0), (8 - feats.shape[1], 0), (0, 0)))
+                phone = np.repeat(feats8, 2, axis=1).astype(np.float32)
 
-                    hop_m = out_wav[-self.hop_model :].astype(np.float32)
-                    if self.model_sr != self.target_sr:
-                        x_old = np.arange(len(hop_m), dtype=np.float64)
-                        x_new = np.linspace(0, max(1, len(hop_m) - 1), self.hop_48k)
-                        hop_out = np.interp(x_new, x_old, hop_m).astype(np.float32)
-                    else:
-                        hop_out = hop_m
-                    hop_out = np.tanh(hop_out * 3.8) * 0.85
-                    fade = np.linspace(0.0, 1.0, self.sola_len, dtype=np.float32)
-                    hop_out[: self.sola_len] = self._sola_tail * (1.0 - fade) + hop_out[: self.sola_len] * fade
-                    self._sola_tail = hop_out[-self.sola_len :].copy()
+                f0_1d = f0_raw[0].astype(np.float32)
+                f0_1d[conf[0] < 0.30] = 0.0
+                if abs(shift_st) > 0.05:
+                    f0_1d = f0_1d * (2.0 ** (shift_st / 12.0))
+                f0_16 = np.interp(np.linspace(0, max(1, len(f0_1d) - 1), 16), np.arange(len(f0_1d)), f0_1d).astype(np.float32)
 
+                pitch = self._hz_to_mel_coarse(f0_16)[None, :]
+                source = self._build_harmonic_source(f0_16, upp=self.upp)
+                prev_inputs = [phone, pitch, source, rnd]
                 self.last_infer_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                with self._lock:
-                    self._out_fifo.extend(hop_out.tolist())
+
+        if self.lite is not None:
+            self.lite.release()
+
+    def _push_audio_hop(self, out_wav: np.ndarray) -> None:
+        hop_m = out_wav[-self.hop_model :].astype(np.float32)
+        if self.model_sr != self.target_sr:
+            x_old = np.arange(len(hop_m), dtype=np.float64)
+            x_new = np.linspace(0, max(1, len(hop_m) - 1), self.hop_48k)
+            hop_out = np.interp(x_new, x_old, hop_m).astype(np.float32)
+        else:
+            hop_out = hop_m
+        hop_out = np.tanh(hop_out * 3.8) * 0.85
+        fade = np.linspace(0.0, 1.0, self.sola_len, dtype=np.float32)
+        hop_out[: self.sola_len] = self._sola_tail * (1.0 - fade) + hop_out[: self.sola_len] * fade
+        self._sola_tail = hop_out[-self.sola_len :].copy()
+        with self._lock:
+            self._out_fifo.extend(hop_out.tolist())
 
     def close(self) -> None:
         self._stop.set()
         self._event.set()
         self._thread.join(timeout=1.5)
-        self.lite.release()

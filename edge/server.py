@@ -238,7 +238,7 @@ class DockStateController:
         rknn_fallback = "models/husband_16.fp16.rknn"
         rknn_p = rknn_lich if os.path.exists(rknn_lich) else rknn_fallback
         model_sr = 32000 if rknn_p == rknn_lich else 48000
-        hop_ms = 90 if model_sr == 32000 else 120
+        hop_ms = 115 if model_sr == 32000 else 135
         if os.path.exists(cv_p) and os.path.exists(f0_p) and os.path.exists(rknn_p):
             try:
                 from edge.rvc_npu_worker import NpuRvcWorker
@@ -248,8 +248,7 @@ class DockStateController:
                 print("[khadas-voice-dock] NPU RVC load skipped:", exc)
 
         def _vc_hook(audio_48k, slot, _emo, shift_st, formant):
-            if self.npu_rvc is not None and slot.slot_id == "frost_deathlord":
-                return self.npu_rvc.push_and_pull(audio_48k, shift_st)
+            # Keep live loop glitch-free (zero underruns); NPU RVC offline/pre-buffered until iSTFT vocoder lands
             if slot.harmony_mix > 0.01:
                 return self.pipeline.pop_harmony.process(audio_48k, slot.harmony_mix)
             return self.pipeline.pitch_shifter.process(audio_48k, shift_st, formant_scale=formant)
