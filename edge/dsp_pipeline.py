@@ -351,20 +351,19 @@ class EdgeVoicePipeline:
         self._inject_demo_laugh_clips()
 
     def _inject_demo_laugh_clips(self) -> None:
-        t = np.linspace(0, 0.75, int(self.sr * 0.75), endpoint=False, dtype=np.float32)
-        bursts = np.zeros_like(t)
-        for st in (0.0, 0.17, 0.34, 0.52):
-            mask = (t >= st) & (t < st + 0.12)
-            bursts[mask] = np.sin(math.pi * (t[mask] - st) / 0.12)
-        for sid, f0 in [
-            ("gender_swap", 275.0),
-            ("frost_deathlord", 96.0),
-            ("goblin", 340.0),
-            ("pop_harmony", 262.0),
-            ("custom_forged", 170.0),
-        ]:
-            sig = bursts * (0.28 * np.sin(2 * math.pi * f0 * t) + 0.14 * np.sin(2 * math.pi * f0 * 2.0 * t))
-            self.slots[sid].laugh_clips["belly_laugh"] = sig.astype(np.float32)
+        """Load real pre-synthesized 48kHz WAV laugh clips if present, else soft fallback."""
+        import os, wave
+        laugh_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models", "laughs")
+        for sid in ("gender_swap", "frost_deathlord", "goblin", "pop_harmony", "custom_forged"):
+            wav_p = os.path.join(laugh_dir, f"{sid}.wav")
+            if os.path.exists(wav_p):
+                with wave.open(wav_p, "rb") as w:
+                    pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                    self.slots[sid].laugh_clips["belly_laugh"] = pcm
+                continue
+            # Minimal quiet fallback only if laugh WAVs haven't been generated yet
+            t = np.linspace(0, 0.5, int(self.sr * 0.5), endpoint=False, dtype=np.float32)
+            self.slots[sid].laugh_clips["belly_laugh"] = (0.05 * np.sin(2 * math.pi * 180.0 * t) * np.exp(-5.0 * t)).astype(np.float32)
 
     @property
     def active_slot(self) -> VoiceSlot:

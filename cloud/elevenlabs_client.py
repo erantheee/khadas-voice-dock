@@ -119,8 +119,15 @@ def design_voice_previews(
     )
     text_to_use = preview_text.strip() if len(preview_text.strip()) >= 100 else default_text
 
+    desc = (voice_description or "").strip()
+    if len(desc) < 25:
+        desc = (
+            f"{desc}, rich natural expressive human voice with clear articulation, "
+            "warm chest resonance and authentic conversational cadence."
+        ).strip(", ")
+
     payload: Dict[str, Any] = {
-        "voice_description": voice_description[:900],
+        "voice_description": desc[:900],
         "model_id": "eleven_ttv_v3",
         "guidance_scale": 5.0,
         "should_enhance": False,
