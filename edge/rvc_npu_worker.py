@@ -119,8 +119,8 @@ class NpuRvcWorker:
                 self._in_ring_16k = np.roll(self._in_ring_16k, -len(hop16))
                 self._in_ring_16k[-len(hop16) :] = hop16
 
-                # Skip heavy inference on pure silence
-                if float(np.sqrt(np.mean(self._in_ring_16k ** 2))) < 0.004:
+                # Lower silence gate so normal headset speech isn't dropped
+                if float(np.sqrt(np.mean(self._in_ring_16k ** 2))) < 0.0008:
                     hop_out = np.zeros(self.hop_48k, dtype=np.float32)
                 else:
                     feats = self.cv_sess.run(None, {self.cv_in: self._in_ring_16k[None, :]})[0]
@@ -136,7 +136,7 @@ class NpuRvcWorker:
                         },
                     )
                     f0_1d = f0_raw[0].astype(np.float32)
-                    f0_1d[conf[0] < 0.35] = 0.0
+                    f0_1d[conf[0] < 0.30] = 0.0
                     if abs(shift_st) > 0.05:
                         f0_1d = f0_1d * (2.0 ** (shift_st / 12.0))
                     f0_16 = np.interp(np.linspace(0, max(1, len(f0_1d) - 1), 16), np.arange(len(f0_1d)), f0_1d).astype(np.float32)
@@ -145,7 +145,7 @@ class NpuRvcWorker:
                     source = self._build_harmonic_source(f0_16, upp=480)
                     out_wav = self.lite.inference(inputs=[phone, pitch, source, rnd])[0].reshape(-1)
 
-                    hop_out = out_wav[-self.hop_48k :].astype(np.float32)
+                    hop_out = np.tanh(out_wav[-self.hop_48k :].astype(np.float32) * 4.5) * 0.85
                     fade = np.linspace(0.0, 1.0, self.sola_len, dtype=np.float32)
                     hop_out[: self.sola_len] = self._sola_tail * (1.0 - fade) + hop_out[: self.sola_len] * fade
                     self._sola_tail = out_wav[-self.sola_len :].copy()

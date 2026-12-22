@@ -116,7 +116,7 @@ function render() {
   }
   document.getElementById("micOnboardBtn").style.background = state.mic_source === "auto" ? "#0284c7" : "#334155";
   document.getElementById("micHeadsetBtn").style.background = state.mic_source === "headset" ? "#0284c7" : "#334155";
-  document.getElementById("meterLabel").textContent = `IN: ${state.in_peak_db}dB | OUT: ${state.out_peak_db}dB | ${state.loop_ms}ms`;
+  document.getElementById("meterLabel").textContent = `IN: ${state.in_peak_db}dB | OUT: ${state.out_peak_db}dB | 基频:${state.speaker_f0_hz}Hz(${state.speaker_gender} ${state.applied_shift_st>=0?'+':''}${state.applied_shift_st}st)`;
   const grid = document.getElementById("slots");
   grid.innerHTML = "";
   for (const s of state.slots) {
@@ -221,7 +221,7 @@ refresh();
 
 
 class DockStateController:
-    def __init__(self, start_audio: bool = True, initial_vol_pct: int = 35) -> None:
+    def __init__(self, start_audio: bool = True, initial_vol_pct: int = 55) -> None:
         self.npu_rvc = None
         self.recording_active = False
         self._rec_chunks: list[np.ndarray] = []
@@ -236,10 +236,13 @@ class DockStateController:
             except Exception as exc:
                 print("[khadas-voice-dock] NPU RVC load skipped:", exc)
 
-        def _vc_hook(audio_48k, slot, _emo):
-            if self.npu_rvc is not None and slot.slot_id in ("gender_swap", "frost_deathlord", "goblin", "custom_forged"):
-                return self.npu_rvc.push_and_pull(audio_48k, slot.pitch_semitones)
-            return self.pipeline.pitch_shifter.process(audio_48k, slot.pitch_semitones)
+        def _vc_hook(audio_48k, slot, _emo, shift_st):
+            # Only use husband_16.fp16.rknn on male-target slots; gender_swap/goblin/pop_harmony use fast adaptive DSP until dedicated .rknn weights are trained
+            if self.npu_rvc is not None and slot.slot_id in ("frost_deathlord",):
+                return self.npu_rvc.push_and_pull(audio_48k, shift_st)
+            if slot.harmony_mix > 0.01:
+                return self.pipeline.pop_harmony.process(audio_48k, slot.harmony_mix)
+            return self.pipeline.pitch_shifter.process(audio_48k, shift_st)
 
         self.pipeline = EdgeVoicePipeline(
             sample_rate=48000,
@@ -285,7 +288,7 @@ class DockStateController:
         for ctrl in ("PCM", "Headphone", "Speaker", "Master"):
             subprocess.run(["amixer", "-c", str(card), "sset", ctrl, f"{vol_pct}%", "unmute"], capture_output=True)
         if enable_headset_mic:
-            subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "80%", "unmute"], capture_output=True)
+            subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "100%", "unmute"], capture_output=True)
         else:
             subprocess.run(["amixer", "-c", str(card), "sset", "Mic", "0%", "mute"], capture_output=True)
 
@@ -346,6 +349,9 @@ class DockStateController:
                 "loop_ms": self.runner.loop_ms if self.runner else 0.0,
                 "hw_volume_pct": self.hw_volume_pct,
                 "mic_source": self.mic_source,
+                "speaker_f0_hz": self.pipeline.speaker_f0_hz,
+                "speaker_gender": self.pipeline.speaker_gender,
+                "applied_shift_st": self.pipeline.applied_shift_st,
                 "slots": [
                     {"slot_id": s.slot_id, "name": s.name, "pitch": s.pitch_semitones}
                     for s in self.pipeline.slots.values()

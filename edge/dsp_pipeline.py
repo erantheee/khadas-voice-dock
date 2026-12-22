@@ -25,6 +25,7 @@ class VoiceSlot:
     slot_id: str
     name: str
     pitch_semitones: float = 0.0
+    target_f0_hz: float = 0.0  # >0 enables auto male/female speaker F0 detection & adaptive pitch shift
     sub_octave_mix: float = 0.0
     harmony_mix: float = 0.0  # >0 enables Auto-Tune + major 3rd/5th Pop harmony
     nasal_peak_hz: float = 0.0
@@ -38,25 +39,28 @@ class VoiceSlot:
 DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     "gender_swap": VoiceSlot(
         slot_id="gender_swap",
-        name="性别转换 (男⇄女自然变声)",
-        pitch_semitones=5.2,
-        chest_cut_hz=230.0,
+        name="性别转换 (自适应男⇄女)",
+        pitch_semitones=0.0,
+        target_f0_hz=225.0,  # Female target (if speaker >175Hz, auto-flips to 115Hz male!)
+        chest_cut_hz=210.0,
         reverb_wet=0.10,
         transient_boost=1.05,
     ),
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
-        name="巫妖王 (Frost Deathlord)",
-        pitch_semitones=-3.5,
-        sub_octave_mix=0.34,
-        chest_cut_hz=70.0,
-        reverb_wet=0.30,
+        name="巫妖王 (自适应深沉男低音)",
+        pitch_semitones=-4.0,
+        target_f0_hz=92.0,   # Automatically shifts female (~220Hz -> -15st) or male (~125Hz -> -5st) down to 92Hz
+        sub_octave_mix=0.38,
+        chest_cut_hz=65.0,
+        reverb_wet=0.32,
         transient_boost=1.15,
     ),
     "goblin": VoiceSlot(
         slot_id="goblin",
-        name="地精 (Goblin / B-Box)",
+        name="地精 (尖利嘶哑狡猾)",
         pitch_semitones=7.5,
+        target_f0_hz=315.0,
         nasal_peak_hz=2450.0,
         chest_cut_hz=330.0,
         reverb_wet=0.04,
@@ -64,11 +68,11 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "pop_harmony": VoiceSlot(
         slot_id="pop_harmony",
-        name="豪华和声 Pop 歌手 (Auto-Tune)",
+        name="豪华和声 Pop 歌手 (每句开唱)",
         pitch_semitones=0.0,
-        harmony_mix=0.72,
-        chest_cut_hz=120.0,
-        reverb_wet=0.28,
+        harmony_mix=0.82,
+        chest_cut_hz=110.0,
+        reverb_wet=0.30,
         transient_boost=1.10,
     ),
     "custom_forged": VoiceSlot(
@@ -308,7 +312,7 @@ class PopHarmonyEngine:
         ds = self._ring[::4]  # 12kHz
         rms = float(np.sqrt(np.mean(ds * ds)))
 
-        if rms < 0.010:
+        if rms < 0.0025:
             self._silence_blocks += 1
             if self._silence_blocks == 25:  # ~250ms pause -> pick a new random Pop melody motif!
                 self._motif_idx = (self._motif_idx + int(time.time_ns() % 3) + 1) % len(self._MELODY_MOTIFS)
@@ -371,9 +375,14 @@ class EdgeVoicePipeline:
         self.sr = sample_rate
         self.slots: Dict[str, VoiceSlot] = {k: v for k, v in DEFAULT_SLOTS.items()}
         self.active_slot_id: str = "frost_deathlord"
-        self.denoise_strength: float = 0.72
-        self.gate_floor_linear: float = 10.0 ** (-48.0 / 20.0)
-        self.output_gain: float = 0.45
+        self.denoise_strength: float = 0.65
+        self.gate_floor_linear: float = 10.0 ** (-56.0 / 20.0)
+        self.input_preamp: float = 4.0     # +12 dB mic preamp for inline headset / dynamic mics
+        self.output_gain: float = 0.72     # Balanced monitor loudness (adjustable on UI)
+        self.speaker_f0_hz: float = 0.0
+        self.speaker_gender: str = "检测中"
+        self.applied_shift_st: float = 0.0
+        self._f0_ring = np.zeros(2048, dtype=np.float32)
         self.bbox = BBoxTransientDetector(sample_rate, align_delay_samples=vc_align_delay_samples)
         self.crossfader = IcOocCrossfader(sample_rate, fade_ms=15.0)
         self.laugh_mixer = LaughTriggerMixer(sample_rate)
@@ -466,25 +475,59 @@ class EdgeVoicePipeline:
 
         return (0.89 * np.tanh(y * (1.0 + 0.25 * emotion_boost))).astype(np.float32)
 
+    def _update_speaker_f0(self, x: np.ndarray) -> None:
+        n = len(x)
+        self._f0_ring = np.roll(self._f0_ring, -n)
+        self._f0_ring[-n:] = x
+        ds = self._f0_ring[::4]  # 12kHz
+        if float(np.sqrt(np.mean(ds * ds))) < 0.008:
+            return
+        min_lag = int(12000 / 380)
+        max_lag = int(12000 / 75)
+        acf = np.correlate(ds, ds, mode="full")[len(ds) - 1 :]
+        if acf[0] <= 1e-8:
+            return
+        seg = acf[min_lag:max_lag]
+        best_idx = int(np.argmax(seg))
+        if seg[best_idx] / acf[0] > 0.42:
+            f0 = 12000.0 / (min_lag + best_idx)
+            self.speaker_f0_hz = round(f0 if self.speaker_f0_hz <= 0.0 else (0.78 * self.speaker_f0_hz + 0.22 * f0), 1)
+            self.speaker_gender = "女声" if self.speaker_f0_hz >= 172.0 else "男声"
+
+    def _compute_adaptive_shift(self, slot: VoiceSlot) -> float:
+        if slot.target_f0_hz <= 0.0 or self.speaker_f0_hz <= 40.0:
+            self.applied_shift_st = slot.pitch_semitones
+            return slot.pitch_semitones
+        target = slot.target_f0_hz
+        # For gender_swap: automatically flip target opposite to detected speaker gender
+        if slot.slot_id == "gender_swap":
+            target = 115.0 if self.speaker_f0_hz >= 172.0 else 225.0
+        shift = 12.0 * math.log2(target / self.speaker_f0_hz)
+        self.applied_shift_st = round(float(np.clip(shift, -15.0, 14.0)), 1)
+        return self.applied_shift_st
+
     def process_block(self, pcm_in: np.ndarray) -> np.ndarray:
-        x = np.asarray(pcm_in, dtype=np.float32)
+        x_raw = np.asarray(pcm_in, dtype=np.float32)
+        x = np.tanh(x_raw * self.input_preamp).astype(np.float32)
         clean_ooc = self._denoise_nearfield(x)
         transients, _ = self.bbox.process(x)
+        self._update_speaker_f0(clean_ooc)
 
         rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(clean_ooc * clean_ooc)) + 1e-6))
         emotion_boost = float(np.clip((rms_db + 34.0) / 22.0, 0.0, 1.0))
 
         slot = self.active_slot
+        shift_st = self._compute_adaptive_shift(slot)
         if self._vc_fn is not None:
-            voiced = self._vc_fn(clean_ooc, slot, emotion_boost)
+            voiced = self._vc_fn(clean_ooc, slot, emotion_boost, shift_st)
         elif slot.harmony_mix > 0.01:
             voiced = self.pop_harmony.process(clean_ooc, slot.harmony_mix)
         else:
-            voiced = self.pitch_shifter.process(clean_ooc, slot.pitch_semitones)
+            voiced = self.pitch_shifter.process(clean_ooc, shift_st)
 
         ic_voice = self._apply_character_fx(voiced, slot, emotion_boost)
         ic_voice = np.clip(ic_voice + transients * (0.45 * slot.transient_boost), -0.98, 0.98).astype(np.float32)
         ic_voice = self.laugh_mixer.mix(ic_voice)
 
         mixed = self.crossfader.mix(ic_voice, clean_ooc)
-        return np.clip(mixed * self.output_gain, -0.70, 0.70).astype(np.float32)
+        return np.clip(mixed * self.output_gain, -0.88, 0.88).astype(np.float32)
