@@ -19,6 +19,14 @@ from edge.alsa_duplex import AlsaDuplexRunner
 from edge.audio_devices import list_alsa_devices, select_io_pair
 from edge.dsp_pipeline import EdgeVoicePipeline, VoiceSlot
 import os
+import numpy as np
+from cloud.elevenlabs_client import (
+    STYLE_PRESET_PROMPTS,
+    design_voice_previews,
+    float32_to_wav_bytes,
+    save_designed_voice,
+    synthesize_laugh_pcm,
+)
 
 
 TOUCH_UI_HTML = """<!doctype html>
@@ -71,19 +79,20 @@ TOUCH_UI_HTML = """<!doctype html>
   <div id="slots" class="grid"></div>
 
   <div class="forge">
-    <div style="font-weight:700;">🎙️ 20s 声纹采集 + 风格一键调音 (8765 同款生成样本选声上板)</div>
+    <div style="font-weight:700;">🎙️ 20s 真实采声 + 8765 同款生成样本选声上板</div>
     <div class="row" style="margin:8px 0;">
-      <button class="act" style="background:#1e293b;" onclick="pickPreset('自然性别转换，保留本人语调但音色变为磁性异性')">性别转换</button>
-      <button class="act" style="background:#1e293b;" onclick="pickPreset('冰封巫妖王，极度低沉沙哑带寒冰死亡压迫感')">巫妖王</button>
-      <button class="act" style="background:#1e293b;" onclick="pickPreset('狡黠奸诈的地精商人，尖细快速带沙哑鼻音')">地精</button>
-      <button class="act" style="background:#1e293b;" onclick="pickPreset('豪华流行Pop主唱，清亮有呼吸感与宽广共鸣')">豪华Pop</button>
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('gender_swap', '自然性别转换：保留本人语调，音色变为自然磁性异性')">性别转换</button>
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('frost_deathlord', '冰封巫妖王：低沉沙哑带寒冰死亡压迫感')">巫妖王</button>
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('goblin', '地精/鱼人：尖细滑稽沙哑鼻音，语速狡黠')">地精</button>
+      <button class="act" style="background:#1e293b;" onclick="pickPreset('pop_harmony', '豪华Pop歌手：清亮通透带呼吸感与演唱会磁性')">豪华Pop</button>
     </div>
-    <input id="prompt" class="prompt" placeholder="或输入自定义自然语言描述，例如：苍老沙哑的矮人酒馆老板"/>
+    <input id="prompt" class="prompt" placeholder="或输入英文/中文风格描述，例如：Deep gravelly dwarven tavern keeper"/>
     <div class="row">
-      <button id="recBtn" class="act" onclick="startVoiceprint20s()">🎙️ 录 20s 声纹并生成调音样本</button>
+      <button id="recBtn" class="act" onclick="startVoiceprint20s()">🎙️ 录 20s 声纹并生成 3 组样本</button>
       <button class="act laugh" onclick="triggerLaugh()">😂 测试“哈哈哈”真笑</button>
     </div>
-    <div id="statusMsg" class="meta">实时链路 100% 板端离线运行；20s 采声后通过云端生成样本并微调下发板载。</div>
+    <div id="candidates" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;"></div>
+    <div id="statusMsg" class="meta">实时链路 100% 板端离线运行；点击录音后直接对着当前麦克风朗读 20 秒。</div>
   </div>
 
 <script>
@@ -131,22 +140,64 @@ async function triggerLaugh() {
   const d = await r.json();
   document.getElementById("statusMsg").textContent = d.message;
 }
-function pickPreset(txt) {
+let selectedStyleKey = "";
+function pickPreset(key, txt) {
+  selectedStyleKey = key;
   document.getElementById("prompt").value = txt;
 }
 async function startVoiceprint20s() {
   const btn = document.getElementById("recBtn");
   const p = document.getElementById("prompt").value.trim() || "自然性别转换，磁性清晰";
   btn.disabled = true;
+  document.getElementById("candidates").innerHTML = "";
+  await fetch("/api/record/start", {method:"POST"});
   for (let sec = 20; sec >= 1; sec--) {
-    btn.textContent = `🔴 正在采集声纹 (${sec}s)... 请自然朗读`;
+    btn.textContent = `🔴 板端正在采声 (${sec}s)... 请自然朗读`;
     await new Promise(r => setTimeout(r, 1000));
   }
-  btn.textContent = "☁️ 正在按描述生成样本并微调上板...";
-  document.getElementById("statusMsg").textContent = "20s 声纹已采集！正在走云端生成候选样本与微调下发，期间可先切上方基模试听...";
-  await fetch("/api/forge_stub", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({prompt:p})});
+  btn.textContent = "☁️ 正在上传 20s 声纹生成 3 组试听样本...";
+  document.getElementById("statusMsg").textContent = "正在调用云端生成 3 组调音样本，约 8-12 秒...";
+  try {
+    const r = await fetch("/api/forge/design", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({prompt:p, style_key:selectedStyleKey})
+    });
+    const d = await r.json();
+    if (!r.ok || !d.previews) throw new Error(d.error || "生成失败");
+    const box = document.getElementById("candidates");
+    d.previews.forEach((cand, idx) => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;background:#0f172a;padding:8px;border-radius:10px;";
+      const aud = document.createElement("audio");
+      aud.controls = true;
+      aud.src = `data:${cand.media_type};base64,${cand.audio_base_64}`;
+      aud.style.flex = "1";
+      const useBtn = document.createElement("button");
+      useBtn.className = "act";
+      useBtn.style.flex = "0 0 auto";
+      useBtn.textContent = `选样本 ${idx+1} 上板`;
+      useBtn.onclick = () => selectCandidate(cand.generated_voice_id, p);
+      row.appendChild(aud);
+      row.appendChild(useBtn);
+      box.appendChild(row);
+    });
+    document.getElementById("statusMsg").textContent = `已生成 ${d.previews.length} 组样本（参考录音 ${d.rec_seconds}s），试听后点击“选样本上板”！`;
+  } catch (e) {
+    document.getElementById("statusMsg").textContent = "样本生成失败: " + e.message;
+  }
   btn.disabled = false;
-  btn.textContent = "🎙️ 录 20s 声纹并生成调音样本";
+  btn.textContent = "🎙️ 录 20s 声纹并生成 3 组样本";
+}
+async function selectCandidate(genId, promptTxt) {
+  document.getElementById("statusMsg").textContent = "正在保存选定音色并生成专属真笑切片注入板端...";
+  const r = await fetch("/api/forge/select", {
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({generated_voice_id:genId, prompt:promptTxt})
+  });
+  const d = await r.json();
+  document.getElementById("statusMsg").textContent = d.message || "已锁定上板！";
   refresh();
 }
 let _volTimer = null;
@@ -172,6 +223,8 @@ refresh();
 class DockStateController:
     def __init__(self, start_audio: bool = True, initial_vol_pct: int = 35) -> None:
         self.npu_rvc = None
+        self.recording_active = False
+        self._rec_chunks: list[np.ndarray] = []
         cv_p = "models/contentvec_int8.onnx"
         f0_p = "models/swift.onnx"
         rknn_p = "models/husband_16.fp16.rknn"
@@ -192,6 +245,29 @@ class DockStateController:
             sample_rate=48000,
             vc_fn=_vc_hook if self.npu_rvc is not None else None,
         )
+
+    def _on_audio_block(self, mono_48k: np.ndarray) -> np.ndarray:
+        if self.recording_active:
+            # Cap at 25 seconds @ 48kHz
+            if len(self._rec_chunks) < 2500:
+                self._rec_chunks.append(mono_48k.copy())
+        return self.pipeline.process_block(mono_48k)
+
+    def start_recording(self) -> None:
+        with self.lock:
+            self._rec_chunks = []
+            self.recording_active = True
+
+    def stop_recording_wav_16k(self) -> tuple[Optional[bytes], float]:
+        with self.lock:
+            self.recording_active = False
+            chunks = list(self._rec_chunks)
+        if not chunks:
+            return None, 0.0
+        full_48k = np.concatenate(chunks)
+        dur = round(len(full_48k) / 48000.0, 1)
+        wav_bytes = float32_to_wav_bytes(full_48k[::3], sample_rate=16000)
+        return wav_bytes, dur
         self.lock = threading.Lock()
         self.last_forge_prompt: str = ""
         self.hw_volume_pct: int = max(10, min(75, initial_vol_pct))
@@ -235,7 +311,7 @@ class DockStateController:
             self.runner = AlsaDuplexRunner(
                 capture_hw=mic.hw_id,
                 playback_hw=hp.hw_id,
-                process_cb=self.pipeline.process_block,
+                process_cb=self._on_audio_block,
                 sample_rate=48000,
                 block_frames=480,
                 in_channels=2,
@@ -334,6 +410,44 @@ def make_handler(ctrl: DockStateController):
             if self.path == "/api/input_source":
                 ctrl.set_mic_source(str(data.get("source", "auto")))
                 self._send_json(ctrl.snapshot())
+                return
+            if self.path == "/api/record/start":
+                ctrl.start_recording()
+                self._send_json({"ok": True})
+                return
+            if self.path == "/api/forge/design":
+                try:
+                    raw_prompt = str(data.get("prompt", "")).strip()
+                    style_key = str(data.get("style_key", "")).strip()
+                    desc = STYLE_PRESET_PROMPTS.get(style_key, raw_prompt)
+                    if style_key and raw_prompt:
+                        desc = f"{STYLE_PRESET_PROMPTS[style_key]} ({raw_prompt})"
+                    wav_bytes, dur = ctrl.stop_recording_wav_16k()
+                    previews = design_voice_previews(
+                        voice_description=desc or "Warm expressive fantasy character voice",
+                        reference_wav_bytes=wav_bytes,
+                        prompt_strength=0.65,
+                    )
+                    self._send_json({"ok": True, "rec_seconds": dur, "previews": previews})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
+                return
+            if self.path == "/api/forge/select":
+                try:
+                    gen_id = str(data["generated_voice_id"])
+                    prompt_txt = str(data.get("prompt", "Custom Voice"))
+                    saved = save_designed_voice(f"Dock-{int(time.time())}", prompt_txt, gen_id)
+                    vid = saved["voice_id"]
+                    laugh_pcm = synthesize_laugh_pcm(vid, target_sr=48000)
+                    with ctrl.lock:
+                        ctrl.last_forge_prompt = prompt_txt
+                        slot = VoiceSlot(slot_id="custom_forged", name=f"Custom · {prompt_txt[:10]}")
+                        slot.laugh_clips["belly_laugh"] = laugh_pcm
+                        ctrl.pipeline.slots["custom_forged"] = slot
+                        ctrl.pipeline.active_slot_id = "custom_forged"
+                    self._send_json({"ok": True, "voice_id": vid, "message": f"已保存音色 {vid[:8]} 并注入专属真笑切片！(点击测试哈哈哈可听)"})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
                 return
             if self.path == "/api/forge_stub":
                 with ctrl.lock:
