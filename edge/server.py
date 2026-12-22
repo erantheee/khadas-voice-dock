@@ -428,16 +428,21 @@ def make_handler(ctrl: DockStateController):
                 with ctrl.lock:
                     ctrl.swap_dir = "m2f" if d == "m2f" else "f2m"
                     gs = ctrl.pipeline.slots["gender_swap"]
+                    lk = ctrl.pipeline.slots["frost_deathlord"]
                     if ctrl.swap_dir == "m2f":
                         gs.pitch_semitones = 7.5
                         gs.formant_scale = 1.24
                         gs.chest_cut_hz = 200.0
                         gs.name = "性别转换 (男→女 · 零原声泄露)"
+                        lk.pitch_semitones = -1.5
+                        lk.formant_scale = 0.84
                     else:
                         gs.pitch_semitones = -7.5
                         gs.formant_scale = 0.76
                         gs.chest_cut_hz = 60.0
                         gs.name = "性别转换 (女→男 · 零原声泄露)"
+                        lk.pitch_semitones = -8.5
+                        lk.formant_scale = 0.78
                 self._send_json(ctrl.snapshot())
                 return
             if self.path == "/api/record/start":
