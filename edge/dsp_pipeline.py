@@ -42,23 +42,23 @@ class VoiceSlot:
 DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     "gender_swap": VoiceSlot(
         slot_id="gender_swap",
-        name="性别转换 (女→男 · 零原声泄露)",
-        pitch_semitones=-7.5,
-        target_f0_hz=0.0,    # Fixed locked shift (no mid-sentence gender flip!)
-        formant_scale=0.76,   # Deep male vocal tract
-        chest_cut_hz=60.0,    # Keep male chest low-end!
-        reverb_wet=0.05,
-        transient_boost=0.0,  # CRITICAL: NEVER mix dry >4.5kHz female sibilance back into male voice
+        name="性别转换 (女→男 · 清晰不闷)",
+        pitch_semitones=-6.0,
+        target_f0_hz=0.0,
+        formant_scale=0.84,   # Natural male vocal tract without muffled formant crushing
+        chest_cut_hz=75.0,
+        reverb_wet=0.0,       # Zero reverb mud
+        transient_boost=0.0,
     ),
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
-        name="巫妖王 (清晰浑厚 135Hz 双魂)",
-        pitch_semitones=-7.5,
+        name="巫妖王 (刀切清晰 · 冰冠双魂)",
+        pitch_semitones=-6.5,
         target_f0_hz=0.0,
-        formant_scale=0.78,
-        sub_octave_mix=0.14,  # Subtle clean parallel sub-layer (both R2-Short, phase-aligned!)
-        chest_cut_hz=65.0,
-        reverb_wet=0.10,      # Tight crisp hall reverb so diction stays crystal clear
+        formant_scale=0.82,
+        sub_octave_mix=0.28,  # Clean -0.35st + -12st subtle dual-soul blend (zero mud!)
+        chest_cut_hz=75.0,
+        reverb_wet=0.0,       # Replaced muddy hall reverb with crisp 18ms helm reflection
         transient_boost=0.0,
     ),
     "goblin": VoiceSlot(
@@ -496,13 +496,13 @@ class EdgeVoicePipeline:
             y = np.tanh(y * 3.5) * 0.42 + y * 0.58
 
         if slot.sub_octave_mix > 0.01:
-            # Crisp Lich King EQ: mild +3.5dB chest @ 160Hz + +3.5dB articulation @ 2800Hz + subtle -12st shadow
-            lb, la = _biquad_peaking_coeffs(160.0, 1.0, 3.5, self.sr)
-            y, self._lich_chest_zi = _biquad_filter(y, lb, la, self._lich_chest_zi)
-            pb, pa = _biquad_peaking_coeffs(2800.0, 1.4, 3.5, self.sr)
+            # Blizzard Lich King recipe: crisp 3.5kHz presence + subtle -0.35st dual-soul chorus + 18ms helm slap
+            pb, pa = _biquad_peaking_coeffs(3500.0, 1.2, 5.0, self.sr)
             y, self._lich_pres_zi = _biquad_filter(y, pb, pa, self._lich_pres_zi)
-            soul = self.lich_soul_shifter.process(y, -12.0, formant_scale=0.82)
-            y = (1.0 - 0.15 * slot.sub_octave_mix) * y + (slot.sub_octave_mix * 0.55) * soul
+            lb, la = _biquad_peaking_coeffs(150.0, 1.1, 2.5, self.sr)
+            y, self._lich_chest_zi = _biquad_filter(y, lb, la, self._lich_chest_zi)
+            soul = self.lich_soul_shifter.process(y, -0.35, formant_scale=0.88)
+            y = 0.80 * y + 0.24 * soul
 
         if slot.reverb_wet > 0.01:
             y = self.hall_reverb.process(y, min(0.32, slot.reverb_wet * (0.9 + 0.2 * emotion_boost)))
