@@ -30,6 +30,7 @@ import numpy as np
 
 DEFAULT_RVC_LAB_DIR = Path("/Users/eranthe/Documents/audio/local-vc-bench/rvc-lab")
 DEFAULT_APPLIO_DIR = DEFAULT_RVC_LAB_DIR / "Applio"
+REPO_RVC_MODELS_DIR = Path(__file__).resolve().parent.parent / "models" / "rvc"
 
 # Natural training-register F0 centers (Hz) for each RVC v2 character checkpoint.
 # Used to compute a stable, melody-preserving semitone shift (`f0_up_key`) from the
@@ -74,31 +75,34 @@ def _pick_best_pth(directory: Path) -> Optional[str]:
 def discover_trained_pth_models(
     applio_dir: Path = DEFAULT_APPLIO_DIR,
     rvc_lab_dir: Path = DEFAULT_RVC_LAB_DIR,
+    repo_rvc_dir: Path = REPO_RVC_MODELS_DIR,
 ) -> Dict[str, str]:
     """Discover all trained `.pth` checkpoints mapped to Voice Dock `slot_id`s."""
     found: Dict[str, str] = {}
     logs_dir = applio_dir / "logs"
     models_dir = rvc_lab_dir / "models"
 
-    # Legacy folder aliases -> Voice Dock slot_id
+    # Legacy folder aliases + in-repo `models/rvc/<slot_id>` -> Voice Dock slot_id
     search_dirs: Dict[str, List[Path]] = {
-        "goblin": [logs_dir / "goblin", models_dir / "goblin"],
+        "goblin": [repo_rvc_dir / "goblin", logs_dir / "goblin", models_dir / "goblin"],
         "husband_custom": [
+            repo_rvc_dir / "husband_custom",
             models_dir / "husband_voice",
             logs_dir / "husband_voice",
             logs_dir / "husband_custom",
         ],
         "frost_deathlord": [
+            repo_rvc_dir / "frost_deathlord",
             logs_dir / "lich_king",
             logs_dir / "frost_deathlord",
             models_dir / "lich_king",
         ],
-        "girl_young": [logs_dir / "girl_young", models_dir / "girl_young"],
-        "woman_middle": [logs_dir / "woman_middle", models_dir / "woman_middle"],
-        "woman_elder": [logs_dir / "woman_elder", models_dir / "woman_elder"],
-        "man_young": [logs_dir / "man_young", models_dir / "man_young"],
-        "man_middle": [logs_dir / "man_middle", models_dir / "man_middle"],
-        "man_elder": [logs_dir / "man_elder", models_dir / "man_elder"],
+        "girl_young": [repo_rvc_dir / "girl_young", logs_dir / "girl_young", models_dir / "girl_young"],
+        "woman_middle": [repo_rvc_dir / "woman_middle", logs_dir / "woman_middle", models_dir / "woman_middle"],
+        "woman_elder": [repo_rvc_dir / "woman_elder", logs_dir / "woman_elder", models_dir / "woman_elder"],
+        "man_young": [repo_rvc_dir / "man_young", logs_dir / "man_young", models_dir / "man_young"],
+        "man_middle": [repo_rvc_dir / "man_middle", logs_dir / "man_middle", models_dir / "man_middle"],
+        "man_elder": [repo_rvc_dir / "man_elder", logs_dir / "man_elder", models_dir / "man_elder"],
     }
 
     for slot_id, dirs in search_dirs.items():

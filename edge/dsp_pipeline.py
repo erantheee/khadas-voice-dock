@@ -42,28 +42,28 @@ except Exception:  # pragma: no cover - optional fallback when pyrnnoise is abse
 # and drifting character pitch into shrill or inconsistent registers across different input devices.
 DETERMINISTIC_RVC_SEMITONES: Dict[str, Dict[str, int]] = {
     "female": {
-        "husband_custom": -10,   # 北欧式的简单 (8769 golden benchmark: -10st from female -> ~118Hz)
-        "frost_deathlord": -10,  # 巫妖王 · 冰冠双魂 (deep ~118Hz undead lord)
-        "man_elder": -8,         # 老者 · 沧桑老头 (~132Hz grounded elder male, never 175Hz shrill)
-        "man_middle": -10,       # 中年 · 冷峻低沉男 (~118Hz baritone)
-        "man_young": 2,          # 少年 · 清澈正太 (~235Hz boy register)
-        "goblin_male": 7,        # 男地精 (~315-330Hz, 命中 goblin_20e_160s.pth 1.5-4kHz 49.6% 原版尖利鼻音区)
+        "husband_custom": -10,   # 北欧式的简单 (8769 golden benchmark: -10st from ~210Hz -> ~118Hz)
+        "frost_deathlord": -10,  # 巫妖王 · 冰冠双魂 (lich_king_30e_330s.pth ~118Hz)
+        "man_elder": -8,         # 老者 · 沧桑老头 (man_elder_25e_225s.pth ~132Hz 沉稳老年男声)
+        "man_middle": -11,       # 中年 · 冷峻低沉男 (man_middle_30e_420s.pth 实测 110.9Hz)
+        "man_young": 2,          # 少年 · 清澈正太 (man_young_30e_360s.pth 实测 233.6Hz)
+        "goblin_male": 7,        # 男地精 (goblin_20e_160s.pth 1.5-4kHz 49.6% 原版尖利鼻音区)
         "goblin_female": 10,     # 女地精 (~374Hz 纯音高上移，不加额外 EQ 染色)
-        "girl_young": 5,         # 少女 · 萝莉音 (~280Hz)
-        "woman_middle": -1,      # 熟女 · 御姐音 (~198Hz)
-        "woman_elder": -2,       # 老妪 · 慈祥老奶 (~187Hz)
+        "girl_young": 6,         # 少女 · 萝莉音 (girl_young_30e_420s.pth 实测 304.9Hz)
+        "woman_middle": 1,       # 熟女 · 御姐音 (woman_middle_30e_420s.pth 实测 231.5Hz)
+        "woman_elder": -1,       # 老妪 · 慈祥老奶 (woman_elder_30e_510s.pth 实测 193.5Hz)
     },
     "male": {
         "husband_custom": 0,
         "frost_deathlord": -1,
         "man_elder": 1,
-        "man_middle": 0,
-        "man_young": 9,
+        "man_middle": -2,
+        "man_young": 11,
         "goblin_male": 11,
         "goblin_female": 13,
         "girl_young": 12,
-        "woman_middle": 7,
-        "woman_elder": 6,
+        "woman_middle": 10,
+        "woman_elder": 7,
     },
 }
 

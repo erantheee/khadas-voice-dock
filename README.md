@@ -38,10 +38,20 @@ CES 独立走动演示版 **Khadas Edge2 麦克风智能声卡外挂盒（AI Voi
 - `scripts/` — Khadas Edge2 部署与自检脚本
 - `tests/` — 端侧音频链路与状态切换单元测试
 
-## 快速自检
+## 快速自检与 Mac (Apple Silicon MPS) 全 9 底模启动
+
+### 1. 一键拉取全部 9 个 RVC v2 `.pth` 底模（GitHub Release `rvc-models-v1`）
+大体积 `.pth` / `.index` 权重归档在 GitHub Release `rvc-models-v1`（涵盖 `少女 / 熟女 / 老妪 / 少年 / 中年 / 老者 / 地精 / 巫妖王 / 北欧式的简单` 全部 9 个真 RVC v2 模型）：
+
+```bash
+python3 scripts/sync_rvc_models.py
+```
+
+### 2. 启动控制台（macOS Apple Silicon MPS / Khadas Edge2 Linux）
 
 ```bash
 pytest -q
-python3 -m edge.audio_devices
-python3 -m edge.server --port 8080
+./启动Mac变声控制台.command
+# 或命令行启动：
+PYTORCH_ENABLE_MPS_FALLBACK=1 OMP_NUM_THREADS=1 python3 -m edge.server --host 127.0.0.1 --port 8080
 ```
