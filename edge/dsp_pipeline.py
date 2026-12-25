@@ -132,7 +132,7 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     # --- Female Same-Gender Age Tiers ---
     "girl_young": VoiceSlot(
         slot_id="girl_young",
-        name="少女 · 青年女孩",
+        name="少女 · 萝莉音",
         gender_group="female",
         pitch_semitones=2.2,
         formant_scale=1.08,
@@ -146,7 +146,7 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "woman_middle": VoiceSlot(
         slot_id="woman_middle",
-        name="熟女 · 中年妇女",
+        name="熟女 · 御姐音",
         gender_group="female",
         pitch_semitones=-1.6,
         formant_scale=0.94,
@@ -160,7 +160,7 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "woman_elder": VoiceSlot(
         slot_id="woman_elder",
-        name="老妪 · 老年女人",
+        name="老妪 · 慈祥老奶",
         gender_group="female",
         pitch_semitones=-2.8,
         formant_scale=0.90,
@@ -175,7 +175,7 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     # --- Male Same-Gender Age Tiers ---
     "man_young": VoiceSlot(
         slot_id="man_young",
-        name="少年 · 青年男生",
+        name="少年 · 清澈正太",
         gender_group="male",
         pitch_semitones=2.0,
         formant_scale=1.07,
@@ -187,7 +187,7 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "man_middle": VoiceSlot(
         slot_id="man_middle",
-        name="叔音 · 中年男人",
+        name="中年 · 冷峻低沉男",
         gender_group="male",
         pitch_semitones=-1.5,
         formant_scale=0.94,
@@ -201,7 +201,7 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     ),
     "man_elder": VoiceSlot(
         slot_id="man_elder",
-        name="老者 · 老年男人",
+        name="老者 · 沧桑老头",
         gender_group="male",
         pitch_semitones=-2.6,
         formant_scale=0.90,
@@ -217,7 +217,7 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
     "frost_deathlord": VoiceSlot(
         slot_id="frost_deathlord",
         name="巫妖王 · 冰冠双魂",
-        gender_group="shared",
+        gender_group="male",
         pitch_semitones=-6.5,
         male_pitch_semitones=-2.4,
         formant_scale=0.82,
@@ -251,6 +251,23 @@ DEFAULT_SLOTS: Dict[str, VoiceSlot] = {
         chest_cut_hz=100.0,
         reverb_wet=0.20,
         transient_boost=0.35,
+    ),
+    "husband_custom": VoiceSlot(
+        slot_id="husband_custom",
+        name="🎙️ 专属RVC · 北欧式的简单",
+        gender_group="shared",
+        pitch_semitones=-6.0,
+        male_pitch_semitones=0.0,
+        target_f0_hz=132.0,
+        formant_scale=0.86,
+        chest_cut_hz=80.0,
+        body_hz=155.0,
+        body_gain_db=2.8,
+        presence_hz=3000.0,
+        presence_gain_db=2.2,
+        reverb_wet=0.03,
+        transient_boost=0.0,
+        onnx_model_path="models/husband_npu16.onnx",
     ),
     "custom_forged": VoiceSlot(
         slot_id="custom_forged",
@@ -501,7 +518,7 @@ class PopHarmonyEngine:
             self._note_samples = 0
             self._note_idx = (self._note_idx + 1) % len(self._MELODY_MOTIFS[self._motif_idx])
 
-        f0 = estimate_f0_yin(ds, sr=12000, fmin=80.0, fmax=330.0)
+        f0 = estimate_f0_yin(ds, sr=12000, fmin=72.0, fmax=440.0)
         if f0 > 0.0:
             self._smooth_f0 = 0.82 * self._smooth_f0 + 0.18 * f0
 
@@ -520,7 +537,7 @@ class PopHarmonyEngine:
         return self._smooth_shift
 
     def process(self, x: np.ndarray, mix: float) -> np.ndarray:
-        tune_st = self._estimate_singing_shift(x)
+        tune_st = 0.0  # Keep the normalized lead and its original intonation (Dec 24 Khadas baseline).
         lead = self._lead_shifter.process(x, tune_st, formant_scale=1.0)
         third = self._third_shifter.process(x, tune_st + 4.0, formant_scale=1.0)
         fifth = self._fifth_shifter.process(x, tune_st + 7.0, formant_scale=1.0)
@@ -575,7 +592,9 @@ class EdgeVoicePipeline:
         }
         self.gender_bank: str = "female"   # "female" (少女/熟女/老妪) | "male" (少年/叔音/老者)
         self.active_slot_id: str = "girl_young"
+        self._dsp_lock = threading.RLock()
         self.custom_sts_enabled: bool = False  # True = stream utterances through ElevenLabs STS
+        self.neural_slots: set[str] = set()    # Slots backed by real RK3588 NPU RVC models
         self.denoise_strength: float = 0.94
         self.gate_floor_linear: float = 10.0 ** (-36.0 / 20.0)
         self.input_preamp: float = 1.8
@@ -603,6 +622,35 @@ class EdgeVoicePipeline:
         self._sts_silence_blocks: int = 0
         self.on_sts_utterance: Optional[Callable[[np.ndarray, str], None]] = None
 
+        # Two-option Emotion Mode (`emotion_enabled`: False = 没情感·实时变声/唱歌, True = 有情感·全量 8766 ASR->情绪演绎->TTS)
+        self.emotion_enabled: bool = False
+        self.emotion_slider: int = 0
+        self._emo_utt_chunks: List[np.ndarray] = []
+        self._emo_silence_blocks: int = 0
+        self.on_emotion_utterance: Optional[Callable[[np.ndarray, int], None]] = None
+        self.last_block_has_event_audio: bool = False
+        self.suppress_vad_when_playing_speakers: bool = False
+
+        # Smooth TRPG Wound Voice acoustic modulation state (HP/SAN -> click-free interpolation)
+        self._target_wound_pitch: float = 0.0
+        self._target_wound_tremor: float = 0.0
+        self._target_wound_reverb: float = 0.0
+        self._cur_wound_pitch: float = 0.0
+        self._cur_wound_tremor: float = 0.0
+        self._cur_wound_reverb: float = 0.0
+
+        # Sub-70Hz DC & breath-plosive P-pop isolator + smooth loud-input AGC envelope
+        self._dc_hp_b, self._dc_hp_a = _biquad_highpass_coeffs(70.0, sample_rate)
+        self._dc_hp_zi = np.zeros(2, dtype=np.float64)
+        self._in_peak_env: float = 0.15
+
+        # Dynamic >2.5kHz De-Esser / Anti-Resonance Limiter + 7.4kHz harsh-oscillation roll-off
+        self._deess_hp_b, self._deess_hp_a = _biquad_highpass_coeffs(2500.0, sample_rate)
+        self._deess_zi = np.zeros(2, dtype=np.float64)
+        self._deess_gain: float = 1.0
+        self._air_lp_b, self._air_lp_a = _biquad_lowpass_coeffs(7400.0, sample_rate)
+        self._air_lp_zi = np.zeros(2, dtype=np.float64)
+
         # Biquad filter states
         self._chest_zi = np.zeros(2, dtype=np.float64)
         self._body_zi = np.zeros(2, dtype=np.float64)
@@ -612,6 +660,93 @@ class EdgeVoicePipeline:
         self._lich_chest_zi = np.zeros(2, dtype=np.float64)
         self._lich_pres_zi = np.zeros(2, dtype=np.float64)
         self._inject_demo_laugh_clips()
+        self._laugh_eq: dict = {}
+        self._eq_slot: Optional[str] = None
+        self._registers = dict(
+            girl_young=240,
+            woman_middle=214,
+            woman_elder=190,
+            man_young=164,
+            man_middle=137,
+            man_elder=151,
+            frost_deathlord=111,
+            goblin=325,
+            pop_harmony=207,
+            husband_custom=132,
+        )
+        # Natural RVC v2 training F0 centers (Hz) for melody-preserving neural semitone transposition
+        self._rvc_registers = dict(
+            goblin=296.0,
+            husband_custom=120.0,
+            frost_deathlord=120.0,
+            girl_young=305.0,
+            woman_middle=215.0,
+            woman_elder=195.0,
+            man_young=236.0,
+            man_middle=116.0,
+            man_elder=175.2,
+        )
+        self._speaker_base_frames: deque[float] = deque(maxlen=240)
+        self._rvc_locked_keys: Dict[str, int] = {}
+        self._pitch_frames: deque[float] = deque(maxlen=21)
+        self._pitch_gap = 0
+        self._last_voice: Optional[VoiceSlot] = None
+        self._shift: Optional[float] = None
+        self._window = np.hanning(480)
+        self._edges = np.array([1, 3, 5, 8, 12, 16, 21, 27, 34, 42, 52, 65, 81])
+        self._centers = (self._edges[:-1] + self._edges[1:]) * 0.5
+        self._ref_ids: dict = {}
+        for preset in self.slots.values():
+            self._profile(preset)
+
+    def _profile(self, slot: VoiceSlot) -> None:
+        clip = slot.laugh_clips.get("belly_laugh")
+        if clip is None or len(clip) < 24000 or self.sr != 48000:
+            return
+        frames = clip[: len(clip) // 480 * 480].reshape(-1, 480)
+        self._laugh_eq[slot.slot_id] = self._band_energy(frames).mean(axis=0)
+        self._ref_ids[slot.slot_id] = id(clip)
+
+    def _band_energy(self, frames: np.ndarray) -> np.ndarray:
+        p = np.abs(np.fft.rfft(frames * self._window, axis=-1)) ** 2
+        return np.add.reduceat(p, self._edges, axis=-1)[..., :-1]
+
+    def _match_laugh(self, y: np.ndarray, sid: str) -> np.ndarray:
+        """Exact Dec 24 Khadas causal minimum-phase spectral envelope matcher calibrated to each slot's laugh baseline."""
+        if sid not in self._laugh_eq or len(y) != 480:
+            return y
+        if self._eq_slot != sid:
+            self._eq_slot = sid
+            self._eq_energy = None
+            self._eq_gain = np.zeros(len(self._centers))
+            self._eq_ticks = 0
+            self._taps = np.r_[1.0, np.zeros(127)]
+            self._tail = np.zeros(127)
+        if np.max(np.abs(y)) > 0.019:
+            e = self._band_energy(y)
+            if e[:7].sum() > 0.6 * e[7:].sum():
+                self._eq_energy = e if self._eq_energy is None else 0.96 * self._eq_energy + 0.04 * e
+                self._eq_ticks += 1
+                if self._eq_ticks % 5 == 0:
+                    ref = self._laugh_eq[sid]
+                    src = self._eq_energy
+                    d = 10.0 * np.log10((ref / ref.sum() + 0.0005) / (src / src.sum() + 0.0005))
+                    d = np.convolve(np.pad(d, 1, mode="edge"), [0.18, 0.64, 0.18], "valid")
+                    # Preserve full [-9, +7dB] formant sculpting in 100Hz-2.5kHz (F1/F2/F3 character identity),
+                    # while capping upper-band (>2.7kHz) boost so loud/high notes never trigger piercing 3-7kHz screech!
+                    hi_cap = np.array([7.0, 7.0, 7.0, 7.0, 6.5, 6.0, 5.0, 3.8, 2.0, 0.8, 0.0, -1.0])
+                    g = np.minimum(np.clip(0.86 * d, -9.0, 7.0), hi_cap[: len(d)])
+                    g -= np.clip(10.0 * np.log10(np.dot(src, 10.0 ** (g / 10.0)) / src.sum()), -2.0, 3.0)
+                    self._eq_gain += 0.32 * (g - self._eq_gain)
+                    db = np.interp(np.arange(241), np.r_[self._centers, 105], np.r_[self._eq_gain, 0.0])
+                    cep = np.fft.irfft(db * np.log(10.0) / 20.0)
+                    cep[1:240] *= 2.0
+                    cep[241:] = 0.0
+                    self._taps = np.fft.irfft(np.exp(np.fft.rfft(cep)))[:128]
+        z = np.convolve(y, self._taps)
+        z[:127] += self._tail
+        self._tail = z[480:].copy()
+        return z[:480].astype(np.float32)
 
     def visible_slots(self) -> List[VoiceSlot]:
         """Return the 3 same-gender age-tier presets for `self.gender_bank` + shared character/custom slots."""
@@ -622,6 +757,8 @@ class EdgeVoicePipeline:
 
     def set_gender_bank(self, bank: str) -> None:
         self.gender_bank = "male" if bank == "male" else "female"
+        # Immediately recalculate shared-slot neural transposition (e.g. 女地精 352Hz vs 男地精 296Hz)
+        self._rvc_locked_keys.pop("goblin", None)
         cur = self.slots.get(self.active_slot_id)
         if cur is None or cur.gender_group != self.gender_bank:
             self.active_slot_id = "man_young" if self.gender_bank == "male" else "girl_young"
@@ -636,9 +773,10 @@ class EdgeVoicePipeline:
             "girl_young": "gender_swap.wav",
             "woman_middle": "gender_swap.wav",
             "woman_elder": "gender_swap.wav",
-            "man_young": "gender_swap.wav",
-            "man_middle": "frost_deathlord.wav",
-            "man_elder": "frost_deathlord.wav",
+            "man_young": "man_young.wav",
+            "man_middle": "man_middle.wav",
+            "man_elder": "man_elder.wav",
+            "husband_custom": "man_middle.wav",
         }
         for sid, slot in self.slots.items():
             wav_p = os.path.join(laugh_dir, f"{sid}.wav")
@@ -659,6 +797,33 @@ class EdgeVoicePipeline:
     def set_ic_mode(self, ic_enabled: bool) -> None:
         self.crossfader.target_ic = ic_enabled
 
+    def set_emotion_mode(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if not flag and self.emotion_enabled:
+            self._emo_utt_chunks = []
+            self._emo_silence_blocks = 0
+        self.emotion_enabled = flag
+        self.emotion_slider = 85 if flag else 0
+
+    def set_emotion_slider(self, slider_pct: int) -> None:
+        val = max(0, min(100, int(slider_pct)))
+        if val == 0 and self.emotion_slider > 0:
+            self._emo_utt_chunks = []
+            self._emo_silence_blocks = 0
+        self.emotion_slider = val
+        self.emotion_enabled = val > 0
+
+    def set_wound_targets(self, pitch_delta_st: float = 0.0, tremor_boost: float = 0.0, reverb_boost: float = 0.0) -> None:
+        self._target_wound_pitch = float(np.clip(pitch_delta_st, -1.5, 0.5))
+        self._target_wound_tremor = float(np.clip(tremor_boost, 0.0, 0.55))
+        self._target_wound_reverb = float(np.clip(reverb_boost, 0.0, 0.25))
+
+    def _step_wound_smoothing(self) -> None:
+        alpha = 0.035  # ~280ms smooth glide @ 10ms blocks -> zero clicks on sudden HP/SAN changes
+        self._cur_wound_pitch += alpha * (self._target_wound_pitch - self._cur_wound_pitch)
+        self._cur_wound_tremor += alpha * (self._target_wound_tremor - self._cur_wound_tremor)
+        self._cur_wound_reverb += alpha * (self._target_wound_reverb - self._cur_wound_reverb)
+
     def trigger_paralinguistic_laugh(self, intensity: float = 0.85) -> bool:
         clips = self.active_slot.laugh_clips
         key = "belly_laugh" if intensity >= 0.7 and "belly_laugh" in clips else next(iter(clips), "")
@@ -669,12 +834,34 @@ class EdgeVoicePipeline:
 
     def _denoise_nearfield(self, x: np.ndarray) -> np.ndarray:
         rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
-        target_g = 1.0 if rms >= self.gate_floor_linear else float(np.clip((rms / self.gate_floor_linear) ** 2.2 * 0.08, 0.015, 0.25))
-        alpha = 0.75 if target_g > self._gate_env else 0.12
-        self._gate_env = (1.0 - alpha) * self._gate_env + alpha * target_g
+        target_g = (
+            1.0
+            if rms >= self.gate_floor_linear
+            else float(np.clip((rms / self.gate_floor_linear) ** 2.2 * 0.08, 0.015, 0.25))
+        )
+        alpha = 0.55 if target_g > self._gate_env else 0.12
+        prev_env = self._gate_env
+        self._gate_env = (1.0 - alpha) * prev_env + alpha * target_g
+        if abs(self._gate_env - prev_env) > 1e-4 and len(x) > 1:
+            env_ramp = np.linspace(prev_env, self._gate_env, len(x), dtype=np.float32)
+            return (x * env_ramp).astype(np.float32)
         return (x * self._gate_env).astype(np.float32)
 
     def _apply_character_fx(self, x: np.ndarray, slot: VoiceSlot, emotion_boost: float) -> np.ndarray:
+        eff_tremor = min(0.65, slot.age_tremor + self._cur_wound_tremor)
+        eff_reverb = min(0.34, slot.reverb_wet + self._cur_wound_reverb)
+
+        if slot.slot_id in self.neural_slots:
+            y = x.copy()
+            n = len(y)
+            if self._cur_wound_tremor > 0.015:
+                t_idx = np.arange(n, dtype=np.float32)
+                t_ph = self._tremor_phase + (2.0 * math.pi * 5.3 / self.sr) * t_idx
+                y = (y * (1.0 + (0.16 * self._cur_wound_tremor) * np.sin(t_ph))).astype(np.float32)
+            if eff_reverb > 0.01:
+                y = self.hall_reverb.process(y, min(0.34, eff_reverb * (0.9 + 0.2 * emotion_boost)))
+            return (0.92 * np.tanh(y * (1.0 + 0.12 * emotion_boost))).astype(np.float32)
+
         y = x.copy()
         n = len(y)
 
@@ -705,11 +892,11 @@ class EdgeVoicePipeline:
             nb, na = _biquad_peaking_coeffs(slot.nasal_peak_hz, 2.1, 8.5, self.sr)
             y, self._nasal_zi = _biquad_filter(y, nb, na, self._nasal_zi)
 
-        if slot.age_tremor > 0.01:
-            # Elderly physiological ~5.1Hz amplitude shimmer
+        if eff_tremor > 0.01:
+            # Elderly / low-SAN physiological ~5.1Hz amplitude shimmer
             t_idx = np.arange(n, dtype=np.float32)
             t_ph = self._tremor_phase + (2.0 * math.pi * 5.1 / self.sr) * t_idx
-            shimmer = 1.0 + (0.14 * slot.age_tremor) * np.sin(t_ph)
+            shimmer = 1.0 + (0.15 * eff_tremor) * np.sin(t_ph)
             y = (y * shimmer).astype(np.float32)
 
         if slot.lowpass_hz > 500.0:
@@ -726,8 +913,8 @@ class EdgeVoicePipeline:
             soul = self.lich_soul_shifter.process(y, -0.35, formant_scale=0.88)
             y = 0.80 * y + 0.24 * soul
 
-        if slot.reverb_wet > 0.01:
-            y = self.hall_reverb.process(y, min(0.30, slot.reverb_wet * (0.9 + 0.2 * emotion_boost)))
+        if eff_reverb > 0.01:
+            y = self.hall_reverb.process(y, min(0.34, eff_reverb * (0.9 + 0.2 * emotion_boost)))
 
         return (0.92 * np.tanh(y * (1.0 + 0.18 * emotion_boost))).astype(np.float32)
 
@@ -736,27 +923,100 @@ class EdgeVoicePipeline:
         self._f0_ring = np.roll(self._f0_ring, -n)
         self._f0_ring[-n:] = x
         ds = self._f0_ring[::4]  # 12kHz
-        f0 = estimate_f0_yin(ds, sr=12000, fmin=80.0, fmax=330.0)
+        f0 = estimate_f0_yin(ds, sr=12000, fmin=72.0, fmax=440.0)
+        if 72.0 <= f0 <= 440.0:
+            self._pitch_gap = 0
+            self._pitch_frames.append(float(f0))
+            if 80.0 <= f0 <= 330.0:
+                self._speaker_base_frames.append(float(f0))
+        else:
+            self._pitch_gap += 1
+            if self._pitch_gap == 28:
+                self._pitch_frames.clear()
+                self._shift = None
+                self._eq_slot = None
         if f0 > 0.0:
             self.speaker_f0_hz = round(f0 if self.speaker_f0_hz <= 0.0 else (0.80 * self.speaker_f0_hz + 0.20 * f0), 1)
             self.speaker_gender = "女声" if self.speaker_f0_hz >= 170.0 else "男声"
 
+    def target_rvc_f0_hz(self, slot_id: str) -> float:
+        """Return target RVC F0 center (Hz), raising `goblin` to 352Hz (+9st from ~210Hz) in female bank."""
+        if slot_id == "goblin" and self.gender_bank == "female":
+            return 352.0
+        return float(self._rvc_registers.get(slot_id, float(self._registers.get(slot_id, 200.0))))
+
+    def compute_neural_rvc_key(self, slot_id: str) -> int:
+        """Compute stable, melody-preserving integer `f0_up_key` for a neural RVC `.pth` slot.
+
+        Locks the speaker's baseline register with 3.8st hysteresis so singing high or low notes
+        preserves 100% of the sung melody instead of flattening pitch toward a fixed center.
+        """
+        target_hz = self.target_rvc_f0_hz(slot_id)
+        if len(self._speaker_base_frames) >= 8:
+            base_hz = float(np.median(self._speaker_base_frames))
+        elif self.speaker_f0_hz >= 75.0:
+            base_hz = float(self.speaker_f0_hz)
+        else:
+            base_hz = 210.0  # Default female baseline until mic detects male/female speaker F0
+        raw_st = float(np.clip(12.0 * math.log2(max(target_hz, 65.0) / max(base_hz, 65.0)), -12.0, 12.0))
+        if slot_id == "goblin" and self.gender_bank == "female":
+            # Ensure female goblin always pitches unmistakably higher (+9..+12st) even from lower vocal frames
+            raw_st = float(np.clip(raw_st, 9.0, 12.0))
+        prev_key = self._rvc_locked_keys.get(slot_id)
+        if prev_key is None:
+            key = int(round(raw_st))
+            if len(self._speaker_base_frames) >= 8:
+                self._rvc_locked_keys[slot_id] = key
+            return key
+        # Update locked transposition only if long-term speaker baseline moved by >= 3.8 semitones (different speaker gender)
+        if len(self._speaker_base_frames) >= 60 and abs(raw_st - prev_key) >= 3.8:
+            key = int(round(raw_st))
+            self._rvc_locked_keys[slot_id] = key
+            return key
+        return prev_key
+
     def _compute_adaptive_shift(self, slot: VoiceSlot, n_samples: int) -> tuple[float, float]:
-        base_st = (
-            slot.male_pitch_semitones
-            if (self.gender_bank == "male" and slot.male_pitch_semitones is not None)
-            else slot.pitch_semitones
-        )
-        if slot.target_f0_hz > 0.0 and 75.0 <= self.speaker_f0_hz <= 320.0:
-            base_st = float(np.clip(12.0 * math.log2(slot.target_f0_hz / self.speaker_f0_hz), -9.0, 9.5))
+        # Exact Dec 24 Khadas cross-speaker register convergence:
+        # Regardless of whether speaker is male or female, converges cleanly to the character's target register!
+        sid = slot.slot_id
+        if sid in self.neural_slots:
+            rvc_key = float(self.compute_neural_rvc_key(sid)) + round(self._cur_wound_pitch)
+            self.applied_shift_st = round(rvc_key, 2)
+            return rvc_key, 1.0
+        if self._last_voice is not slot:
+            self._last_voice = slot
+            self._shift = None
+            self._eq_slot = None
+            if id(slot.laugh_clips.get("belly_laugh")) != self._ref_ids.get(sid):
+                self._profile(slot)
+        target = self._registers.get(sid, slot.target_f0_hz)
+        base_st = slot.pitch_semitones
+        if target and len(self._pitch_frames) >= 3:
+            center = float(np.median(self._pitch_frames))
+            goal = max(-20.0, min(22.0, 12.0 * math.log2(target / center)))
+            if self._shift is None:
+                self._shift = goal
+            elif abs(goal - self._shift) > 0.16:
+                self._shift += max(-0.85, min(0.85, 0.16 * (goal - self._shift)))
+            base_st = self._shift
+        elif target and self.speaker_f0_hz >= 72.0:
+            base_st = max(-20.0, min(22.0, 12.0 * math.log2(target / self.speaker_f0_hz)))
 
-        if slot.age_tremor > 0.01:
-            # Subtle 5.1Hz physiological pitch vibrato (+/- 0.16st) for elderly presets
+        base_st += self._cur_wound_pitch
+        total_tremor = min(0.65, slot.age_tremor + self._cur_wound_tremor)
+        if total_tremor > 0.01:
             self._tremor_phase = (self._tremor_phase + 2.0 * math.pi * 5.1 * (n_samples / self.sr)) % (2.0 * math.pi)
-            base_st += (0.42 * slot.age_tremor) * math.sin(self._tremor_phase)
+            base_st += (0.42 * total_tremor) * math.sin(self._tremor_phase)
 
-        self.applied_shift_st = round(base_st, 1)
-        return base_st, slot.formant_scale
+        # Cross-gender vocal-tract formant compensation: prevents female formants leaking on male targets (and vice versa)
+        eff_formant = slot.formant_scale
+        if base_st <= -4.5 and eff_formant > 0.88:
+            eff_formant = float(np.clip(2.0 ** (base_st / 24.0), 0.78, 0.88))
+        elif base_st >= 4.5 and eff_formant < 1.10 and sid != "goblin":
+            eff_formant = float(np.clip(2.0 ** (base_st / 26.0), 1.08, 1.20))
+
+        self.applied_shift_st = round(base_st, 2)
+        return base_st, eff_formant
 
     def _capture_sts_vad(self, clean_ooc: np.ndarray, voice_id: str) -> None:
         rms = float(np.sqrt(np.mean(clean_ooc * clean_ooc)))
@@ -784,45 +1044,175 @@ class EdgeVoicePipeline:
             return
         self.on_sts_utterance(utt_48k, voice_id)
 
+    def _capture_emotion_vad(self, clean_ooc: np.ndarray) -> None:
+        rms = float(np.sqrt(np.mean(clean_ooc * clean_ooc)))
+        speaking = rms >= (self.gate_floor_linear * 1.12)
+        if speaking:
+            self._emo_silence_blocks = 0
+            if len(self._emo_utt_chunks) < 750:  # Max 7.5s per phrase
+                self._emo_utt_chunks.append(clean_ooc.copy())
+            if len(self._emo_utt_chunks) >= 750:
+                self._flush_emotion_utterance()
+        elif self._emo_utt_chunks:
+            self._emo_silence_blocks += 1
+            self._emo_utt_chunks.append(clean_ooc.copy())
+            if self._emo_silence_blocks >= 34:  # ~340ms natural phrase pause
+                self._flush_emotion_utterance()
+
+    def _flush_emotion_utterance(self) -> None:
+        chunks = self._emo_utt_chunks
+        self._emo_utt_chunks = []
+        self._emo_silence_blocks = 0
+        if len(chunks) < 30 or self.on_emotion_utterance is None:  # >= 0.30s so short "哈哈"/"呜呜" triggers cleanly
+            return
+        utt_48k = np.concatenate(chunks)
+        if float(np.sqrt(np.mean(utt_48k * utt_48k))) < self.gate_floor_linear * 0.85:
+            return
+        self.on_emotion_utterance(utt_48k, self.emotion_slider)
+
+    def apply_offline_slot_fx(self, pcm_48k: np.ndarray, slot: VoiceSlot) -> np.ndarray:
+        """Apply character EQ / tremor / Lich dual-soul / harmony to an entire synthesized clip offline."""
+        if len(pcm_48k) == 0:
+            return pcm_48k
+        y = pcm_48k.astype(np.float32).copy()
+        if slot.harmony_mix > 0.01:
+            sh3 = RubberBandStream(self.sr, finer_r3=False)
+            sh5 = RubberBandStream(self.sr, finer_r3=False)
+            out_chunks = []
+            for off in range(0, len(y), 480):
+                blk = y[off : off + 480]
+                if len(blk) < 480:
+                    blk = np.pad(blk, (0, 480 - len(blk)))
+                h = 0.56 * sh3.process(blk, 4.0, 1.0) + 0.44 * sh5.process(blk, 7.0, 1.0)
+                out_chunks.append((1.0 - 0.22 * slot.harmony_mix) * blk + (0.52 * slot.harmony_mix) * h)
+            sh3.close()
+            sh5.close()
+            y = np.concatenate(out_chunks)[: len(pcm_48k)].astype(np.float32)
+
+        if slot.chest_cut_hz > 65.0 and slot.slot_id not in self.neural_slots:
+            cb, ca = _biquad_highpass_coeffs(slot.chest_cut_hz, self.sr)
+            y, _ = _biquad_filter(y, cb, ca, np.zeros(2, dtype=np.float64))
+        if slot.body_hz > 60.0 and abs(slot.body_gain_db) > 0.1 and slot.slot_id not in self.neural_slots:
+            bb, ba = _biquad_peaking_coeffs(slot.body_hz, 1.25, slot.body_gain_db, self.sr)
+            y, _ = _biquad_filter(y, bb, ba, np.zeros(2, dtype=np.float64))
+        if slot.sub_octave_mix > 0.01:
+            pb, pa = _biquad_peaking_coeffs(3500.0, 1.2, 4.5, self.sr)
+            y, _ = _biquad_filter(y, pb, pa, np.zeros(2, dtype=np.float64))
+            soul_rb = RubberBandStream(self.sr, finer_r3=False)
+            soul_chunks = []
+            for off in range(0, len(y), 480):
+                blk = y[off : off + 480]
+                if len(blk) < 480:
+                    blk = np.pad(blk, (0, 480 - len(blk)))
+                soul_chunks.append(soul_rb.process(blk, -0.35, formant_scale=0.88))
+            soul_rb.close()
+            soul = np.concatenate(soul_chunks)[: len(y)]
+            y = (0.80 * y + 0.24 * soul).astype(np.float32)
+
+        eff_tremor = min(0.65, slot.age_tremor + self._target_wound_tremor)
+        if eff_tremor > 0.015:
+            t_idx = np.arange(len(y), dtype=np.float32)
+            y = (y * (1.0 + (0.16 * eff_tremor) * np.sin(2.0 * math.pi * 5.1 * t_idx / self.sr))).astype(np.float32)
+        return np.clip(y, -0.92, 0.92).astype(np.float32)
+
     def process_block(self, pcm_in: np.ndarray) -> np.ndarray:
+        with self._dsp_lock:
+            return self._process_block_locked(pcm_in)
+
+    def _tame_piercing_highs(self, y: np.ndarray) -> np.ndarray:
+        """Dynamic >2.5kHz de-esser & anti-howl resonance clamp: transparent on normal speech, clamps loud high-freq screech."""
+        hi_band, self._deess_zi = _biquad_filter(y, self._deess_hp_b, self._deess_hp_a, self._deess_zi)
+        hi_rms = float(np.sqrt(np.mean(hi_band * hi_band)) + 1e-8)
+        full_rms = float(np.sqrt(np.mean(y * y)) + 1e-8)
+        # Clamp both absolute >2.5kHz piercing energy (>0.052 RMS) and excessive high-to-total ratio at medium/high volume
+        ceil_rms = min(0.052, max(0.018, 0.46 * full_rms))
+        target_g = 1.0 if hi_rms <= ceil_rms else float(np.clip(ceil_rms / hi_rms, 0.16, 1.0))
+        alpha = 0.70 if target_g < self._deess_gain else 0.15
+        prev_g = self._deess_gain
+        self._deess_gain = (1.0 - alpha) * prev_g + alpha * target_g
+        if prev_g < 0.995 or self._deess_gain < 0.995:
+            ramp = np.linspace(prev_g, self._deess_gain, len(y), dtype=np.float32)
+            y = (y - (1.0 - ramp) * hi_band).astype(np.float32)
+        y, self._air_lp_zi = _biquad_filter(y, self._air_lp_b, self._air_lp_a, self._air_lp_zi)
+        return y
+
+    def _process_block_locked(self, pcm_in: np.ndarray) -> np.ndarray:
         x_raw = np.asarray(pcm_in, dtype=np.float32)
         n = len(x_raw)
-        x = np.tanh(x_raw * self.input_preamp).astype(np.float32)
+        self._step_wound_smoothing()
+        # 1. Strip <70Hz mic breath-plosives / DC offset BEFORE preamp
+        x_hp, self._dc_hp_zi = _biquad_filter(x_raw, self._dc_hp_b, self._dc_hp_a, self._dc_hp_zi)
+        # 2. Smooth loud-input auto-leveler prevents shouting / high notes from slamming into harsh tanh harmonics
+        blk_pk = float(np.max(np.abs(x_hp))) if n else 0.0
+        atk = 0.68 if blk_pk > self._in_peak_env else 0.06
+        prev_pk = self._in_peak_env
+        self._in_peak_env = (1.0 - atk) * prev_pk + atk * max(blk_pk, 0.12)
+        g_start = min(self.input_preamp, 0.68 / max(0.38, prev_pk))
+        g_end = min(self.input_preamp, 0.68 / max(0.38, self._in_peak_env))
+        g_ramp = np.linspace(g_start, g_end, n, dtype=np.float32) if abs(g_end - g_start) > 1e-3 else g_end
+        x = (np.tanh(x_hp * g_ramp * 1.12) * 0.88).astype(np.float32)
         clean_ooc = self._denoise_nearfield(x)
         transients, _ = self.bbox.process(x)
         self._update_speaker_f0(clean_ooc)
 
         slot = self.active_slot
+        laugh_active = self.laugh_mixer.is_laughing
 
-        # Cloud ElevenLabs live phrase-STS mode (100% genuine neural cross-gender/custom timbre)
-        if (
-            self.crossfader.target_ic
-            and self.custom_sts_enabled
-            and slot.slot_id == "custom_forged"
-            and slot.elevenlabs_voice_id
-        ):
-            self._capture_sts_vad(clean_ooc, slot.elevenlabs_voice_id)
+        # Branch A: 【🔥 有情感】(`emotion_enabled` ON in IC mode) -> Full 8766 `acted_verbatim` (VAD -> ASR+声学情绪 -> 情绪/笑哭编译 -> TTS).
+        # CRITICAL: Mute live mic-to-ear passthrough while recording/synthesizing so user NEVER hears raw/-8.5st voice before TTS!
+        if self.crossfader.target_ic and (self.emotion_enabled or self.emotion_slider > 0):
             sts_audio, has_sts = self.sts_fifo.pop_into(n)
-            # Soft -22dB self-cue while talking so speaker feels mic is live without DAF speech-jamming
-            ic_voice = sts_audio if has_sts else (clean_ooc * 0.08).astype(np.float32)
+            self.last_block_has_event_audio = bool(has_sts or laugh_active)
+            if not (self.suppress_vad_when_playing_speakers and self.last_block_has_event_audio):
+                self._capture_emotion_vad(clean_ooc)
+            ic_voice = sts_audio if has_sts else np.zeros(n, dtype=np.float32)
             ic_voice = self.laugh_mixer.mix(ic_voice)
             mixed = self.crossfader.mix(ic_voice, clean_ooc)
             return np.clip(mixed * self.output_gain, -0.88, 0.88).astype(np.float32)
 
+        # Branch B: 【🎛️ 没情感】 + `custom_forged` (自捏声线) -> Always use authentic ElevenLabs Verbatim STS (NEVER fake -8.5st local DSP!).
+        if self.crossfader.target_ic and slot.slot_id == "custom_forged":
+            sts_audio, has_sts = self.sts_fifo.pop_into(n)
+            self.last_block_has_event_audio = bool(has_sts or laugh_active)
+            if slot.elevenlabs_voice_id:
+                if not (self.suppress_vad_when_playing_speakers and self.last_block_has_event_audio):
+                    self._capture_sts_vad(clean_ooc, slot.elevenlabs_voice_id)
+                ic_voice = sts_audio if has_sts else np.zeros(n, dtype=np.float32)
+            else:
+                # No custom voice forged/mounted yet -> clean 0st original voice (never -8.5st!)
+                ic_voice = sts_audio if has_sts else clean_ooc
+            ic_voice = self.laugh_mixer.mix(ic_voice)
+            mixed = self.crossfader.mix(ic_voice, clean_ooc)
+            return np.clip(mixed * self.output_gain, -0.88, 0.88).astype(np.float32)
+
+        # Branch C: 【🎛️ 没情感】 + Built-in / Neural RVC / Harmony Slots -> Real-time low-latency voice conversion & singing!
+        sts_audio, has_sts = self.sts_fifo.pop_into(n)
+        self.last_block_has_event_audio = bool(has_sts or laugh_active)
+
         rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(clean_ooc * clean_ooc)) + 1e-6))
-        emotion_boost = float(np.clip((rms_db + 34.0) / 22.0, 0.0, 1.0))
+        base_dyn = float(np.clip((rms_db + 34.0) / 22.0, 0.0, 1.0))
+        emotion_boost = min(1.0, base_dyn * 0.75)
 
         shift_st, formant = self._compute_adaptive_shift(slot, n)
-        if self._vc_fn is not None:
-            voiced = self._vc_fn(clean_ooc, slot, emotion_boost, shift_st, formant)
-        elif slot.harmony_mix > 0.01:
-            voiced = self.pop_harmony.process(clean_ooc, slot.harmony_mix)
+        if slot.harmony_mix > 0.01:
+            lead = self.pitch_shifter.process(clean_ooc, shift_st, formant_scale=formant)
+            voiced = self.pop_harmony.process(lead, slot.harmony_mix)
+        elif self._vc_fn is not None:
+            # Feed un-gated `x` into neural RVC (exact 8769 behavior) so quiet Chinese initials (s/sh/x/t/k) are never chopped!
+            vc_in = x if slot.slot_id in self.neural_slots else clean_ooc
+            voiced = self._vc_fn(vc_in, slot, emotion_boost, shift_st, formant)
         else:
             voiced = self.pitch_shifter.process(clean_ooc, shift_st, formant_scale=formant)
 
         ic_voice = self._apply_character_fx(voiced, slot, emotion_boost)
-        if slot.transient_boost > 0.01:
-            ic_voice = np.clip(ic_voice + transients * (0.40 * slot.transient_boost), -0.98, 0.98).astype(np.float32)
+        if slot.transient_boost > 0.01 and slot.slot_id not in self.neural_slots:
+            ic_voice = np.clip(ic_voice + transients * (0.30 * slot.transient_boost), -0.95, 0.95).astype(np.float32)
+        if slot.slot_id not in self.neural_slots:
+            ic_voice = self._match_laugh(ic_voice, slot.slot_id)
+        ic_voice = self._tame_piercing_highs(ic_voice)
+
+        if has_sts:
+            ic_voice = sts_audio
         ic_voice = self.laugh_mixer.mix(ic_voice)
 
         mixed = self.crossfader.mix(ic_voice, clean_ooc)

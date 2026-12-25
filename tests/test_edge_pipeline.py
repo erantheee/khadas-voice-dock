@@ -24,9 +24,9 @@ def test_controller_initializes_with_same_gender_age_tiers():
         "girl_young",
         "woman_middle",
         "woman_elder",
-        "frost_deathlord",
         "goblin",
         "pop_harmony",
+        "husband_custom",
         "custom_forged",
     ]
 
@@ -35,7 +35,7 @@ def test_controller_initializes_with_same_gender_age_tiers():
     ctrl.pipeline.set_gender_bank("male")
     snap_male = ctrl.snapshot()
     male_ids = [s["slot_id"] for s in snap_male["slots"]]
-    assert male_ids[:3] == ["man_young", "man_middle", "man_elder"]
+    assert male_ids[:4] == ["man_young", "man_middle", "man_elder", "frost_deathlord"]
     assert snap_male["active_slot"] == "man_young"
 
 

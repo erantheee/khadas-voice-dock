@@ -7,6 +7,7 @@ Uses a sample-exact output FIFO so every 480-sample ALSA block is 100% continuou
 from __future__ import annotations
 
 import ctypes
+import sys
 from collections import deque
 from typing import Optional
 
@@ -15,7 +16,7 @@ import numpy as np
 
 _RB_LIB = None
 try:
-    _lib = ctypes.CDLL("librubberband.so.2")
+    _lib = ctypes.CDLL("/opt/homebrew/opt/rubberband/lib/librubberband.dylib" if sys.platform == "darwin" else "librubberband.so.2")
     _lib.rubberband_new.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_double, ctypes.c_double]
     _lib.rubberband_new.restype = ctypes.c_void_p
     _lib.rubberband_delete.argtypes = [ctypes.c_void_p]

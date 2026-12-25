@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import numpy as np
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 BASE_URL = "https://api.elevenlabs.io"
 
 STYLE_PRESET_PROMPTS: Dict[str, str] = {
@@ -103,11 +104,20 @@ def load_env_key(name: str = "ELEVENLABS_API_KEY", env_path: str = ".env") -> st
     val = os.getenv(name, "").strip()
     if val:
         return val
-    p = Path(env_path)
-    if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
-            if line.startswith(f"{name}="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    candidates = [Path(env_path)]
+    if env_path == ".env":
+        candidates.extend([_REPO_ROOT / ".env", _REPO_ROOT.parent / "rp-voice-proxy" / ".env"])
+    for p in candidates:
+        if p.exists():
+            try:
+                for line in p.read_text(encoding="utf-8").splitlines():
+                    s = line.strip()
+                    if s.startswith(f"{name}="):
+                        v = s.split("=", 1)[1].strip().strip('"').strip("'")
+                        if v:
+                            return v
+            except Exception:
+                continue
     return ""
 
 
